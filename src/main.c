@@ -2825,7 +2825,10 @@ static void statusbar_draw(void) {
     if (g_bar_winch) {                     /* terminal resized: re-reserve the row */
         g_bar_winch = 0;
         statusbar_query_size();
-        printf("\033[1;%dr", g_bar.rows - 1);
+        /* DECSTBM also homes the cursor to row 1, column 1. Unguarded, the DECSC
+           below saved THAT position, so after any resize everything printed next
+           overwrote the screen from the top. Save and restore around it. */
+        printf("\0337\033[1;%dr\0338", g_bar.rows - 1);
     }
     char bar[1280];
     statusbar_compose(bar, sizeof bar);
@@ -2934,6 +2937,13 @@ static void editor_menu_update(FILE *out, const char *buf, size_t len, size_t cu
     }
     if (*msel >= *mn) *msel = *mn - 1;
     if (*msel < 0)    *msel = 0;
+
+    /* A resize resets the terminal's scroll region to the full screen, but BASI
+       re-reserves the bar row only on its next draw. Catch up first: otherwise the
+       menu believes the last row is reserved, its scroll-to-fit newline scrolls
+       nothing, and it parks the cursor rows above the prompt, where typing then
+       overwrites old output. */
+    if (g_bar.active && g_bar_winch) statusbar_draw();
 
     int row = slashmenu_cpr_row();
     if (row < 1) return;                 /* terminal without CPR: skip the menu */

@@ -97,11 +97,22 @@ static void render_row(FILE *out, const SlashCmd *c, bool sel, int cols) {
     }
 }
 
+/* Erase the `rows` menu lines directly below the cursor, which sits on the
+ * prompt line, and come back. Relative on purpose: a terminal resize shifts the
+ * screen, so the absolute row saved at draw time (st->r0) can point at old
+ * output by now, and positioning by it put the cursor there: what was typed
+ * next overwrote earlier lines. */
+static void erase_menu_below(FILE *out, int rows) {
+    fputs("\0337", out);
+    for (int k = 0; k < rows; k++) fputs("\033[B\r\033[2K", out);
+    fputs("\0338", out);
+}
+
 void slashmenu_close(FILE *out, SlashMenuState *st, int promptw, int cursorcol) {
     if (!st->open) return;
-    for (int k = 0; k < st->rows; k++)
-        fprintf(out, "\033[%d;1H\033[2K", st->r0 + 1 + k);
-    fprintf(out, "\033[%d;%dH", st->r0, 1 + promptw + cursorcol);
+    erase_menu_below(out, st->rows);
+    fputc('\r', out);
+    if (promptw + cursorcol > 0) fprintf(out, "\033[%dC", promptw + cursorcol);
     st->open = false;
     st->rows = 0;
     fflush(out);
@@ -113,9 +124,7 @@ void slashmenu_draw(FILE *out, SlashMenuState *st,
                     int promptw, int cursorcol) {
     /* erase a previously painted menu first (positions are still valid — no
      * output has scrolled the region since the last paint) */
-    if (st->open)
-        for (int k = 0; k < st->rows; k++)
-            fprintf(out, "\033[%d;1H\033[2K", st->r0 + 1 + k);
+    if (st->open) erase_menu_below(out, st->rows);
 
     int need = matchc < SLASHMENU_MAX_VISIBLE ? matchc : SLASHMENU_MAX_VISIBLE;
     if (need <= 0) {                           /* nothing to show */
