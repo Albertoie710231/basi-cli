@@ -221,9 +221,52 @@ volatile sig_atomic_t generate_markdown = 0;
 static pid_t g_srv_pid = 0;
 static void kill_srv(void) { if (g_srv_pid > 0) { srvgen_kill(g_srv_pid); g_srv_pid = 0; } }
 
+/* Ctrl+C: the first press interrupts what is running (the response, a tool) and
+   ends the turn; a second press within CTRL_C_EXIT_MS exits. Before, BASI held its
+   handler only while the model generated and restored SIG_DFL in between, so a
+   Ctrl+C that landed while a tool ran killed the whole session. The terminal and
+   the spawned llama-server are restored/stopped on the way out: the server runs in
+   its own session (setsid) and a default-action exit left it holding the GPU. */
+#define CTRL_C_EXIT_MS 2000
+static volatile long   g_last_ctrl_c_ms = 0;
+static struct termios  g_tty_at_start;
+static volatile sig_atomic_t g_tty_at_start_ok = 0;
+
+static long mono_ms(void) {          /* async-signal-safe (clock_gettime) */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* True when a Ctrl+C now is the second of a pair: exit. Records the press otherwise. */
+static bool ctrl_c_second_press(void) {
+    long now = mono_ms();
+    if (g_last_ctrl_c_ms && now - g_last_ctrl_c_ms < CTRL_C_EXIT_MS) return true;
+    g_last_ctrl_c_ms = now;
+    return false;
+}
+
+static void server_teardown_on_fatal(int sig) {
+    if (g_srv_pid > 0) kill(-g_srv_pid, SIGTERM);
+    if (g_tty_at_start_ok) tcsetattr(STDIN_FILENO, TCSANOW, &g_tty_at_start);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void exit_on_ctrl_c(void) {
+    if (g_srv_pid > 0) kill(-g_srv_pid, SIGTERM);
+    if (g_tty_at_start_ok) tcsetattr(STDIN_FILENO, TCSANOW, &g_tty_at_start);
+    if (write(STDOUT_FILENO, "\033[?2004l\n", 9) < 0) { /* nothing to do */ }
+    signal(SIGINT, SIG_DFL);
+    raise(SIGINT);
+}
+
 static void sigint_handler(int sig) {
     (void)sig;
+    if (ctrl_c_second_press()) { exit_on_ctrl_c(); return; }
     generation_interrupted = 1;
+    static const char m[] = "\n\033[33m[interrupted] press Ctrl+C again to exit\033[0m\n";
+    if (write(STDERR_FILENO, m, sizeof m - 1) < 0) { /* nothing to do */ }
 }
 
 static void setup_sigint_handler(void) {
@@ -233,10 +276,10 @@ static void setup_sigint_handler(void) {
     sigaction(SIGINT, &sa, NULL);
 }
 
+/* Kept for its callers: BASI's handler now stays installed between generations
+   (that gap is where a lone Ctrl+C used to kill the session). */
 static void reset_sigint_handler(void) {
-    struct sigaction sa = {0};
-    sa.sa_handler = SIG_DFL;
-    sigaction(SIGINT, &sa, NULL);
+    setup_sigint_handler();
 }
 
 /* ── Command history ───────────────────────────────────────────────── */
@@ -532,9 +575,18 @@ static char *read_line(const char *prompt) {
                 fflush(stdout);
             }
         } else if (ch == 3) {
-            /* Ctrl-C */
+            /* Ctrl-C: clears the line; on an empty line, a second press exits */
             if (menu.open) slashmenu_close(stdout, &menu, promptw, (int)cursor);
-            printf("^C\n");
+            if (line.len == 0 && ctrl_c_second_press()) {
+                printf("^C\n");
+                fflush(stdout);
+                sb_free(&line);
+                sb_free(&saved);
+                if (raw) disable_raw_mode();
+                return NULL;   /* the caller's EOF path: a clean exit */
+            }
+            if (line.len == 0) printf("^C \033[90m(press Ctrl+C again to exit)\033[0m\n");
+            else               printf("^C\n");
             fflush(stdout);
             sb_free(&line);
             sb_free(&saved);
@@ -2862,6 +2914,10 @@ static void statusbar_setup_terminal(void) {
  * show the cursor, restore cooked mode, then re-raise to die normally. Without
  * this a kill (terminal closed, SIGTERM) would strand the scroll region. */
 static void statusbar_on_fatal(int sig) {
+    /* Closing the terminal window (SIGHUP) or a kill used to leave the spawned
+       llama-server running: it sits in its own session (setsid), so nothing else
+       reaches it, and it kept holding the model in VRAM after BASI was gone. */
+    if (g_srv_pid > 0) kill(-g_srv_pid, SIGTERM);
     static const char reset[] = "\033[r\033[?25h\r\n";
     ssize_t w = write(STDOUT_FILENO, reset, sizeof reset - 1);
     (void)w;
@@ -4470,6 +4526,8 @@ static void run_agentic_turn(char *user_input,
         }
 
         while (tool_iterations < max_tool_iterations) {
+            /* a Ctrl+C while the last tool ran: stop before the next generation */
+            if (tool_iterations > 0 && generation_interrupted) { tm_outcome = "interrupted"; break; }
             tool_iterations++;
             tm_rounds++;
 
@@ -4553,6 +4611,16 @@ static void run_agentic_turn(char *user_input,
                    prompt_tps, gen_tps, meter, cost_note);
             fflush(stdout);
             statusbar_draw();   /* refresh the pinned ctx meter after this turn */
+
+            /* Ctrl+C or a second Esc stopped this response: end the turn here rather
+               than run the tool call it may have started (or loop on). */
+            if (generation_interrupted) {
+                if (ncalls) basi_free_tool_calls(ncalls, n_ncalls);
+                tm_outcome = "interrupted";
+                ADD_MESSAGE("assistant", (result.text && result.text[0]) ? result.text : "[interrupted]");
+                free(result.text);
+                break;
+            }
 
             /* Detect a tool call: native function-calling if the model's
                template supports it, else the legacy <tool> tag. Both resolve
@@ -5053,6 +5121,15 @@ static int tune_cmd(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &g_tty_at_start) == 0) g_tty_at_start_ok = 1;
+    {   /* terminal closed / killed: take the llama-server down with us */
+        struct sigaction ft = {0};
+        ft.sa_handler = server_teardown_on_fatal;
+        sigaction(SIGHUP,  &ft, NULL);
+        sigaction(SIGTERM, &ft, NULL);
+    }
+    setup_sigint_handler();
+
     /* --local has to be seen before the subcommands below, which configure the
        remote endpoint on their own (they dispatch ahead of parse_args). */
     for (int i = 1; i < argc; i++)

@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -184,7 +185,17 @@ void sandbox_maybe_reexec(int argc, char **argv) {
         fprintf(stderr, "\n");
     }
     fflush(stderr);
+    /* bwrap becomes the parent of BASI and sits in the same foreground process
+       group, so a Ctrl+C reaches it too. With the default action it died and the
+       shell took the terminal back, which is why one Ctrl+C always "quit" BASI
+       whatever BASI's own handler did. An ignored signal stays ignored across exec,
+       so bwrap now lets BASI decide (one press interrupts, two exit); BASI installs
+       its handler at startup, which replaces the inherited SIG_IGN. */
+    struct sigaction ign = {0}, prev;
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGINT, &ign, &prev);
     execv(bwrap, args);
+    sigaction(SIGINT, &prev, NULL);   /* exec failed: keep BASI's handler */
     /* exec failed (e.g. user namespaces disabled): say so and continue unsandboxed */
     fprintf(stderr, "\033[33m[sandbox] could not start bwrap (%s) — running WITHOUT a sandbox.\033[0m\n",
             strerror(errno));
