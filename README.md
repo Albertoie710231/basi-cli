@@ -46,7 +46,7 @@ Type `/` for an autocomplete dropdown of every slash command:
   engine (Qwen, Gemma, DeepSeek, custom merges…), not a one-size-fits-all fallback.
 - **Model cookbook** (`/cookbook`) — discover, download, and manage local GGUF models without
   leaving the REPL. Lists cached models, searches trending HuggingFace GGUF repos filtered to what
-  fits your VRAM, and pulls them with `curl` straight into `~/models` (no Python / `hf` dependency);
+  fits your VRAM, and pulls them with the `hf` CLI into the default Hugging Face cache;
   `/model` then switches to them.
 - **Polished REPL** — a live status bar (context meter, active model, permission mode),
   live-rendered markdown, and a slash-command autocomplete dropdown (type `/`).
@@ -126,7 +126,7 @@ for a pure completion of the prompt alone.
 ```sh
 /cookbook                                # cached models + starter picks
 /cookbook search qwen                    # trending GGUF that fits your VRAM
-/cookbook get unsloth/Qwen3.5-9B-GGUF    # download into ~/models (resumable)
+/cookbook get unsloth/Qwen3.5-9B-GGUF    # download into the Hugging Face cache (resumable)
 /cookbook rm qwen3.5                      # delete a cached model
 ```
 

@@ -338,25 +338,20 @@ single_sample:
 
 /* ── Model picker ──────────────────────────────────────────────────── */
 
-#define MODEL_DIRS_MAX 4
+#define MODEL_DIRS_MAX 3
 static const char *model_search_dirs[] = {
-    NULL, /* [0] filled at runtime: ~/.cache/huggingface/hub */
-    NULL, /* [1] filled at runtime: $HOME/models (where /cookbook downloads) */
+    NULL, /* [0] filled at runtime: ~/.cache/huggingface/hub (where /cookbook downloads) */
     ".",
     NULL
 };
 
-/* Resolve the two $HOME-relative search dirs at runtime: [0] the HF hub cache,
- * [1] the ~/models dir /cookbook downloads into. No-op if $HOME is unset. */
+/* Resolve the HF hub cache dir at runtime. No-op if $HOME is unset. */
 static void init_model_search_dirs(void) {
     static char cache_dir[512];
-    static char models_dir[512];
     const char *home = getenv("HOME");
     if (!home) return;
-    snprintf(cache_dir,  sizeof(cache_dir),  "%s/.cache/huggingface/hub", home);
-    snprintf(models_dir, sizeof(models_dir), "%s/models", home);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/huggingface/hub", home);
     model_search_dirs[0] = cache_dir;
-    model_search_dirs[1] = models_dir;
 }
 
 /* GGUF arch metadata used to size offload + KV cache. */
@@ -1108,7 +1103,7 @@ LaunchConfig pick_model(const PickerRemote *remote) {
         }
 
         if (count == 0) {           /* reachable only with a hosted tab to go back to */
-            printf("  No .gguf models found (searched ~/.cache/huggingface/hub, ~/models and .)\n");
+            printf("  No .gguf models found (searched ~/.cache/huggingface/hub and .)\n");
             printf("\n\033[90mTab %s  q quit\033[0m\n", remote->label);
             fflush(stdout);
             unsigned char ch;

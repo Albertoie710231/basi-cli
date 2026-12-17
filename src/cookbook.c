@@ -10,9 +10,9 @@
  *     /cookbook get <repo>     download a GGUF (curl + HF resolve URL)
  *     /cookbook rm [name]      remove cached models (a menu, or one by name)
  *
- * Downloads are self-contained: curl straight from huggingface.co/<repo>/
- * resolve/main/<file> into ~/models (a dir BASI already scans), so no Python /
- * `hf` CLI dependency. `/model <name>` then switches to the freshly pulled file.
+ * Downloads go through the `hf` CLI into the default Hugging Face cache
+ * (~/.cache/huggingface/hub), the one place models live on this box and a dir
+ * the model picker already scans. `/model <name>` then switches to the file.
  */
 #include "cookbook.h"
 
@@ -68,17 +68,6 @@ static const char *ci_find(const char *hay, const char *needle) {
     for (const char *p = hay; *p; p++)
         if (strncasecmp(p, needle, nl) == 0) return p;
     return NULL;
-}
-
-static const char *home_dir(void) {
-    const char *h = getenv("HOME");
-    return (h && *h) ? h : ".";
-}
-
-/* Destination directory for downloads: $HOME/models — one of the dirs the
- * model picker already scans, so a pull is immediately switch-able. */
-static void models_dir(char *out, size_t n) {
-    snprintf(out, n, "%s/models", home_dir());
 }
 
 static const char *base_name(const char *path) {
@@ -166,27 +155,6 @@ static char *http_get_json(const char *url) {
     char *body = run_command(cmd, 4 * 1024 * 1024);
     if (body && !body[0]) { free(body); return NULL; }
     return body;
-}
-
-/* Final Content-Length of a resolve URL (follows redirects to the CDN), or -1
- * if the server won't say. Used to show the size and to skip a completed file. */
-static long remote_size(const char *url) {
-    char cmd[1400];
-    snprintf(cmd, sizeof cmd,
-        "curl -sIL -m 25 -A '" COOKBOOK_UA "' '%s' 2>/dev/null", url);
-    char *hdr = run_command(cmd, 256 * 1024);
-    if (!hdr) return -1;
-    long len = -1;
-    const char *p = hdr;
-    /* keep the LAST content-length seen (the final 200 after redirects) */
-    while ((p = ci_find(p, "content-length:")) != NULL) {
-        const char *v = p + strlen("content-length:");
-        while (*v == ' ' || *v == '\t') v++;
-        if (isdigit((unsigned char)*v)) len = atol(v);
-        p += 1;
-    }
-    free(hdr);
-    return len;
 }
 
 /* ── list ───────────────────────────────────────────────────────────── */
@@ -337,47 +305,39 @@ static bool split_stem(const char *name, size_t *prefix_len, const char **suffix
     return true;
 }
 
-/* Download one file via curl (foreground, resumable, live progress bar).
- * Returns true on a verified-complete local file. */
-static bool download_one(const char *repo, const char *rfilename, const char *dstdir) {
-    if (!safe_rfilename(rfilename)) {
-        printf("\033[31m[cookbook: refusing unsafe filename '%s']\033[0m\n", rfilename);
+/* Download files of one repo into the default Hugging Face cache with
+ * `hf download <repo> <file>...` (foreground, live progress; hf resumes partial
+ * files and skips complete ones). Every name was checked by valid_repo /
+ * safe_rfilename, so single-quoting them is safe. Returns true on hf exit 0. */
+static bool hf_download(const char *repo, char **names, int n) {
+    for (int i = 0; i < n; i++)
+        if (!safe_rfilename(names[i])) {
+            printf("\033[31m[cookbook: refusing unsafe filename '%s']\033[0m\n", names[i]);
+            return false;
+        }
+    if (system("command -v hf >/dev/null 2>&1") != 0) {
+        printf("\033[31m[cookbook: the `hf` CLI is not on PATH — install it with "
+               "`pip install -U huggingface_hub`]\033[0m\n");
         return false;
     }
-    char url[1200];
-    snprintf(url, sizeof url,
-        "https://huggingface.co/%s/resolve/main/%s?download=true", repo, rfilename);
-
-    const char *base = base_name(rfilename);
-    char dest[PATH_MAX];
-    snprintf(dest, sizeof dest, "%s/%s", dstdir, base);
-
-    long rsize = remote_size(url);
-    char szbuf[24]; human_size(rsize, szbuf, sizeof szbuf);
-
-    struct stat st;
-    if (stat(dest, &st) == 0 && rsize > 0 && st.st_size == rsize) {
-        printf("  \033[32m✓\033[0m %s \033[90m(already downloaded, %s)\033[0m\n", base, szbuf);
-        return true;
-    }
-
-    printf("  \033[36m↓\033[0m %s \033[90m(%s)\033[0m\n", base, szbuf);
+    size_t cap = 64 + strlen(repo), len = 0;
+    for (int i = 0; i < n; i++) cap += strlen(names[i]) + 4;
+    char *cmd = malloc(cap);
+    if (!cmd) return false;
+    len += (size_t)snprintf(cmd + len, cap - len, "hf download '%s'", repo);
+    for (int i = 0; i < n; i++)
+        len += (size_t)snprintf(cmd + len, cap - len, " '%s'", names[i]);
+    for (int i = 0; i < n; i++)
+        printf("  \033[36m↓\033[0m %s\n", base_name(names[i]));
     fflush(stdout);
-
-    char cmd[PATH_MAX + 1600];
-    snprintf(cmd, sizeof cmd,
-        "curl -L --fail --progress-bar --retry 3 -C - -A '" COOKBOOK_UA "' "
-        "-o '%s' '%s'", dest, url);
     int rc = system(cmd);
-
-    /* curl exits non-zero on a range-not-satisfiable (file already complete);
-     * treat "file exists at full size" as success regardless of rc. */
-    if (stat(dest, &st) == 0 && (rsize <= 0 ? st.st_size > 0 : st.st_size == rsize))
-        return true;
-
-    printf("\033[31m[cookbook: download of %s failed (curl exit %d)]\033[0m\n",
-           base, rc == -1 ? -1 : (rc >> 8));
-    return false;
+    free(cmd);
+    if (rc != 0) {
+        printf("\033[31m[cookbook: hf download failed (exit %d)]\033[0m\n",
+               rc == -1 ? -1 : (rc >> 8));
+        return false;
+    }
+    return true;
 }
 
 static void cmd_get(const char *rest) {
@@ -445,34 +405,24 @@ static void cmd_get(const char *rest) {
         if (chosen < 0) chosen = 0;   /* nothing recognized — take the first */
     }
 
-    char dstdir[PATH_MAX];
-    models_dir(dstdir, sizeof dstdir);
-    if (mkdir_p(dstdir) != 0) {
-        printf("\033[31m[/cookbook get: cannot create %s (%s)]\033[0m\n\n",
-               dstdir, strerror(errno));
-        for (int i = 0; i < nf; i++) free(files[i]);
-        free(files);
-        return;
-    }
-
     /* multi-part? gather every shard that shares the chosen file's stem. */
+    char **want = malloc(sizeof(char *) * (size_t)nf);
+    int nwant = 0;
     size_t plen; const char *suf;
-    int ok = 0, attempted = 0;
-    if (split_stem(files[chosen], &plen, &suf)) {
-        printf("\033[90m  multi-part model → fetching all shards into %s\033[0m\n", dstdir);
+    if (want && split_stem(files[chosen], &plen, &suf)) {
         for (int i = 0; i < nf; i++) {
             size_t ip; const char *is;
             if (split_stem(files[i], &ip, &is) && ip == plen && strcmp(is, suf) == 0 &&
-                strncmp(files[i], files[chosen], plen) == 0) {
-                attempted++;
-                if (download_one(repo, files[i], dstdir)) ok++;
-            }
+                strncmp(files[i], files[chosen], plen) == 0)
+                want[nwant++] = files[i];
         }
-    } else {
-        printf("\033[90m  → %s\033[0m\n", dstdir);
-        attempted = 1;
-        if (download_one(repo, files[chosen], dstdir)) ok++;
+        printf("\033[90m  multi-part model (%d files) → Hugging Face cache\033[0m\n", nwant);
+    } else if (want) {
+        want[nwant++] = files[chosen];
+        printf("\033[90m  → Hugging Face cache\033[0m\n");
     }
+    bool ok = want && nwant > 0 && hf_download(repo, want, nwant);
+    free(want);
 
     char tagbuf[128];
     snprintf(tagbuf, sizeof tagbuf, "%s", base_name(files[chosen]));
@@ -482,11 +432,10 @@ static void cmd_get(const char *rest) {
     for (int i = 0; i < nf; i++) free(files[i]);
     free(files);
 
-    if (ok == attempted && ok > 0) {
+    if (ok) {
         printf("\n\033[32m✓ downloaded.\033[0m Switch with \033[36m/model %s\033[0m\n\n", tagbuf);
     } else {
-        printf("\n\033[31m[/cookbook get: %d/%d parts failed]\033[0m\n\n",
-               attempted - ok, attempted);
+        printf("\n\033[31m[/cookbook get: download failed]\033[0m\n\n");
     }
     fflush(stdout);
 }
@@ -495,8 +444,8 @@ static void cmd_get(const char *rest) {
 
 /* Resolve what a cached-model path actually deletes. A file inside an HF hub
  * cache (…/models--org--name/…) shares blobs with the rest of that repo, so the
- * deletable unit is the whole models--… dir; a file we pulled into ~/models is
- * just itself. Writes the target path and sets *is_dir. */
+ * deletable unit is the whole models--… dir; any other .gguf (e.g. one in the
+ * cwd) is just itself. Writes the target path and sets *is_dir. */
 static void resolve_delete_target(const char *path, char *target, size_t tn, bool *is_dir) {
     const char *hub = strstr(path, "/models--");
     if (hub) {
@@ -732,7 +681,7 @@ static void cmd_help(void) {
         "  \033[36m/cookbook search\033[0m [query]     trending GGUF models that fit your VRAM\n"
         "  \033[36m/cookbook get\033[0m <org/name>[:q] download a GGUF (q = quant hint, e.g. Q6_K_XL)\n"
         "  \033[36m/cookbook rm\033[0m [name]          remove models — a pick-menu, or one by name\n"
-        "\n\033[90m  After a get, switch to it with /model <name>. Files land in ~/models.\033[0m\n\n");
+        "\n\033[90m  After a get, switch to it with /model <name>. Files land in the Hugging Face cache.\033[0m\n\n");
     fflush(stdout);
 }
 
