@@ -50,6 +50,9 @@ typedef struct {
      * an unchanged model would silently re-run the old script. NULL = omit. */
     const char *backend_name;
     const char *extra_flags;
+    /* Per-layer-embedding table passed as --ple: NULL = auto-detect beside the
+     * model (srvgen_find_ple), "" = none, else this file. */
+    const char *ple_path;
 } SrvLaunch;
 
 /* Write a standalone, runnable llama-server launch script to `path` (creating the
@@ -60,6 +63,13 @@ typedef struct {
  * A vision model's projector is a separate file, and llama-server refuses every
  * image without it. Returns 1 and fills `out` when one exists. */
 int srvgen_find_mmproj(const char *model_path, char *out, size_t outn);
+
+/* Find the per-layer-embedding (PLE) table a split model is missing. Only when a
+ * numbered part of <stem>-00001-of-0000N.gguf is absent from disk, search the
+ * model's folder and its subfolders for a GGUF that holds just
+ * per_layer_token_embd.weight (gguf_is_ple_table); the largest wins. Returns 1
+ * and fills `out` when one exists. */
+int srvgen_find_ple(const char *model_path, char *out, size_t outn);
 
 int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path);
 

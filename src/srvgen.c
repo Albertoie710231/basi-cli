@@ -2,6 +2,7 @@
 #include "srvgen.h"
 #include "util.h"      /* jx_get_string */
 #include "backend.h"   /* backend_active — which llama-server binary to run */
+#include "ggufkv.h"    /* gguf_is_ple_table — spot a standalone PLE table */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -133,6 +134,89 @@ int srvgen_find_mmproj(const char *model_path, char *out, size_t outn) {
     return found;
 }
 
+/* Is a part of `model_path`'s split set missing from disk? A split model is named
+ * <stem>-00001-of-0000N.gguf. Qwen4 publishes its per-layer-embedding table as the
+ * last part, but stores it once for every quant (in an ngram/ subfolder), so the
+ * numbered part never sits next to the model: that gap is the signal to look for
+ * the table. Returns 1 when some part 2..N is absent, else 0. */
+static int split_part_missing(const char *model_path) {
+    size_t len = strlen(model_path);
+    if (len < 20 || strcmp(model_path + len - 5, ".gguf") != 0) return 0;
+    /* ...-XXXXX-of-YYYYY.gguf: walk back over "YYYYY", "-of-", "XXXXX". */
+    const char *end = model_path + len - 5;             /* at ".gguf" */
+    const char *p = end;
+    while (p > model_path && p[-1] >= '0' && p[-1] <= '9') p--;
+    int wn = (int) (end - p);
+    if (wn == 0 || p - model_path < 5 || strncmp(p - 4, "-of-", 4) != 0) return 0;
+    const char *q = p - 4;                              /* at "-of-" */
+    const char *ip = q;
+    while (ip > model_path && ip[-1] >= '0' && ip[-1] <= '9') ip--;
+    int wi = (int) (q - ip);
+    if (wi == 0 || ip == model_path || ip[-1] != '-') return 0;
+    int n = atoi(p);
+    if (n < 2 || n > 999) return 0;
+    for (int k = 1; k <= n; k++) {
+        char part[1200];
+        snprintf(part, sizeof part, "%.*s%0*d-of-%.*s.gguf",
+                 (int) (ip - model_path), model_path, wi, k, wn, p);
+        if (strcmp(part, model_path) == 0) continue;
+        if (access(part, R_OK) != 0) return 1;
+    }
+    return 0;
+}
+
+/* Consider one candidate file for the PLE table; keep the largest (the table's
+ * precision is the only difference between copies, and bigger = closer to the
+ * checkpoint: Qwen4's card measured everything with the BF16 one). */
+static void ple_consider(const char *path, const char *model_path,
+                         char *out, size_t outn, off_t *best) {
+    size_t l = strlen(path);
+    if (l < 5 || strcasecmp(path + l - 5, ".gguf") != 0) return;
+    if (strcmp(path, model_path) == 0) return;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= *best) return;
+    if (!gguf_is_ple_table(path)) return;
+    *best = st.st_size;
+    snprintf(out, outn, "%s", path);
+}
+
+int srvgen_find_ple(const char *model_path, char *out, size_t outn) {
+    if (out && outn) out[0] = '\0';
+    if (!model_path || !*model_path || !out) return 0;
+    if (!split_part_missing(model_path)) return 0;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", model_path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    off_t best = 0;
+    /* The model's folder and its immediate subfolders (Qwen4: ngram/). */
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[1400];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) { ple_consider(p, model_path, out, outn, &best); continue; }
+        if (!S_ISDIR(st.st_mode)) continue;
+        DIR *sd = opendir(p);
+        if (!sd) continue;
+        struct dirent *se;
+        while ((se = readdir(sd)) != NULL) {
+            if (se->d_name[0] == '.') continue;
+            char sp[1700];
+            snprintf(sp, sizeof sp, "%s/%s", p, se->d_name);
+            ple_consider(sp, model_path, out, outn, &best);
+        }
+        closedir(sd);
+    }
+    closedir(d);
+    return best > 0;
+}
+
 int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path) {
     if (!cfg || !path) return -1;
     /* Best-effort create of the parent dir (e.g. .basi/). */
@@ -166,6 +250,17 @@ int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path) {
         char mmproj[1024];
         if (srvgen_find_mmproj(model, mmproj, sizeof mmproj))
             fprintf(f, "  --mmproj \"%s\" \\\n", mmproj);
+    }
+    /* Per-layer-embedding table kept as its own file (Qwen4's n-gram table). It
+     * stays on the SSD: llama-server reads its rows on demand (--lazy-mode auto,
+     * for tensors over 4 GiB), so it costs neither VRAM nor RAM. ple_path NULL =
+     * find it beside the model, "" = none, else the file the user named. */
+    {
+        char ple[1024];
+        const char *use = NULL;
+        if (cfg->ple_path) use = *cfg->ple_path ? cfg->ple_path : NULL;
+        else if (srvgen_find_ple(model, ple, sizeof ple)) use = ple;
+        if (use) fprintf(f, "  --ple \"%s\" \\\n", use);
     }
     /* Per-binary defaults from the backend config (e.g. "-b 2048 -ub 2048": ubatch
      * is the prefill lever, worth more on SYCL than on Vulkan). */

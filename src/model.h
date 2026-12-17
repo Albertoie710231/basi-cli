@@ -47,6 +47,12 @@ LaunchConfig pick_model(const PickerRemote *remote);
  * against what the GPU actually reports afterwards. ngl<0 means "all layers". */
 double basi_predict_vram_mb(const char *model_path, int ngl, int ctx);
 
+/* The picker's rule, for launches that skip the picker (-m, $BASI_MODEL, the saved
+ * default): an MoE whose expert weights the GGUF lists runs with --cpu-moe, experts
+ * in system RAM. basi_predict_vram_mb already assumes it, so a launch without it
+ * puts every expert on the GPU while the estimate says it fits. */
+bool basi_model_prefers_cpu_moe(const char *model_path);
+
 /* Scan the model search dirs for .gguf files. Fills *out with a malloc'd array
  * of malloc'd path strings (caller frees each, then the array) and returns the
  * count. Used by the /model command to resolve a name substring to a path. */

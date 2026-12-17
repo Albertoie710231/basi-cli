@@ -2170,6 +2170,7 @@ typedef struct {
     const char *api_model;          /* --api-model <id>: the model id to send to that endpoint */
     const char *mcp_config;         /* --mcp-config <file>: extra MCP server config, applied last */
     bool        no_mcp;             /* --no-mcp: skip MCP entirely for this run */
+    const char *ple;                /* --ple <file|none>: per-layer-embedding table (NULL = auto) */
     bool        want_exit;          /* -h/--help: caller should return exit_code */
     int         exit_code;
 } Cli;
@@ -2251,6 +2252,9 @@ static Cli parse_args(int argc, char **argv) {
             i++;                           /* ditto: an extra writable path */
         } else if (strcmp(argv[i], "--local") == 0) {
             api_ignore_saved = true;    /* ignore a saved API default this run */
+        } else if (strcmp(argv[i], "--ple") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            c.ple = strcmp(v, "none") == 0 ? "" : v;   /* "" = never attach one */
         } else if ((strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--system") == 0)
                    && i + 1 < argc) {
             c.system_override = argv[++i];
@@ -2293,6 +2297,9 @@ static Cli parse_args(int argc, char **argv) {
                    "                  no flags. `--local` ignores it for one run; `basi-cli api clear`\n"
                    "                  forgets it; `basi-cli api` shows it.\n"
                    "  --local         Ignore the saved API default and use a local GGUF this run\n"
+                   "  --ple <file>    Per-layer-embedding table for llama-server (Qwen4's n-gram\n"
+                   "                  table). Found automatically beside a split model that lacks\n"
+                   "                  its last part; `--ple none` turns that off. Stays on the SSD.\n"
                    "  --allow <dir>   Let the agent write to <dir> too this run (also: .basi/sandbox,\n"
                    "                  one '<path> [rw|ro]' per line)\n"
                    "  --no-sandbox    Let the agent write anywhere you can (BASI_SANDBOX=0 does the same)\n"
@@ -3278,7 +3285,8 @@ static void try_model_switch(const char *arg, char **argv, int argc,
             !strcmp(a,"-c") || !strcmp(a,"--ctx") || !strcmp(a,"--resume") ||
             !strcmp(a,"-p") || !strcmp(a,"--prompt") || !strcmp(a,"--print") ||
             !strcmp(a,"--deepsearch") || !strcmp(a,"-ds") ||
-            !strcmp(a,"--api") || !strcmp(a,"--api-model")) { i++; continue; }  /* + value */
+            !strcmp(a,"--api") || !strcmp(a,"--api-model") ||
+            !strcmp(a,"--ple")) { i++; continue; }  /* + value; --ple names one model's table */
         nv[k++] = (char *)a;
     }
     /* Local vs hosted is re-stated, never carried: a launch-time --api would
@@ -5419,7 +5427,11 @@ int main(int argc, char **argv) {
         else if (picker_spec == 1)      spec_type = "draft-mtp";
         else if (picker_spec < 0 && model_is_mtp) spec_type = "draft-mtp";
         int fa_on = (picker_fa >= 0) ? picker_fa : (spec_type != NULL);
-        int cpu_moe_on = (picker_cpumoe >= 0) ? picker_cpumoe : 0;
+        /* Not chosen in the picker (-m, $BASI_MODEL, the saved default): apply the
+           picker's own rule, so an MoE keeps its experts in RAM however it was
+           launched. Without it, -m on a 35B-A3B put all 13 GB on a 12 GB card. */
+        int cpu_moe_on = (picker_cpumoe >= 0) ? picker_cpumoe
+                                              : basi_model_prefers_cpu_moe(model_path);
 
         /* "How to run llama-server for this model" IS the config now, so BASI keeps
            it as a standalone, editable script (.basi/run-llama-server.sh) and execs
@@ -5438,6 +5450,7 @@ int main(int argc, char **argv) {
             .flash_attn = fa_on, .cpu_moe = cpu_moe_on, .jinja = 1, .reasoning_format = "auto",
             .n_parallel = srv_slots,
             .backend_name = bk->name, .extra_flags = bk->extra_flags,
+            .ple_path = cli.ple,
         };
         if (srvgen_script_matches(script, model_path) &&
             srvgen_script_backend_matches(script, bk->name)) {

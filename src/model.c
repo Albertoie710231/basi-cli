@@ -25,6 +25,7 @@
 #include "srvchat.h"
 #include "bestof.h"
 #include "backend.h"   /* the BACKEND row's candidates */
+#include "ggufkv.h"    /* gguf_is_ple_table — hide PLE tables from the picker */
 #include "vramobs.h"   /* measured VRAM, when this model has launched before */
 
 
@@ -682,6 +683,9 @@ static void scan_gguf_recursive(const char *root, char ***list, int *count, int 
         if (nlen < 5) continue;
         if (strcmp(ent->d_name + nlen - 5, ".gguf") != 0) continue;
         if (strstr(ent->d_name, "mmproj") != NULL) continue;
+        /* A standalone per-layer-embedding table (Qwen4's n-gram file) is part of
+         * a model, not one: it is attached with --ple, never run on its own. */
+        if (gguf_is_ple_table(fullpath)) continue;
 
         if (*count >= *cap) {
             *cap = *cap ? *cap * 2 : 16;
@@ -833,6 +837,17 @@ static int auto_fit_layers(double file_size_mb, GGUFArch arch,
  * offloaded layer must carry ALL of them. */
 static bool arch_prefers_cpu_moe(GGUFArch arch) {
     return arch.n_experts > 0 && arch.layer_expert_mb != NULL;
+}
+
+bool basi_model_prefers_cpu_moe(const char *model_path) {
+    if (!model_path || !*model_path) return false;
+    GGUFArch a = read_gguf_arch(model_path);
+    bool yes = arch_prefers_cpu_moe(a);
+    free(a.layer_weight_mb);
+    free(a.layer_expert_mb);
+    free(a.head_kv_per_layer);
+    free(a.is_swa_per_layer);
+    return yes;
 }
 
 double basi_predict_vram_mb(const char *model_path, int ngl, int ctx) {
