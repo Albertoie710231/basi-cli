@@ -370,3 +370,253 @@ FILE *session_open_new(const char *dir, char **out_path) {
     else free(path);
     return fp;
 }
+
+/* ── Past sessions as documents (the agent's `sessions` tool) ───────── */
+
+/* List entries per page. One entry is ~180 bytes, so a page stays well inside the
+ * tool-result cap, which would otherwise cut the middle out of a long list. */
+#define SESSION_LIST_PAGE 30
+
+/* The first user turn opens with a "[Today's date: ...]" line the harness adds;
+ * it is the same in every session, so it would push the part that tells them
+ * apart out of the preview. */
+static const char *skip_date_stamp(const char *s) {
+    if (strncmp(s, "[Today's date:", 14) == 0) {
+        const char *nl = strchr(s, '\n');
+        if (nl) return nl + 1;
+    }
+    return s;
+}
+
+typedef struct { time_t mtime; char *line; } ListItem;
+
+static int list_item_desc(const void *a, const void *b) {
+    const ListItem *x = a, *y = b;
+    return (y->mtime > x->mtime) - (y->mtime < x->mtime);
+}
+
+static void list_push(ListItem **items, int *n, int *cap, time_t mtime, const char *id,
+                      const char *what, long bytes, const char *tag, const char *first) {
+    char preview[124];
+    size_t k = 0;
+    for (const char *q = first; *q && k < 120; q++)
+        preview[k++] = (*q == '\n' || *q == '\r' || *q == '\t') ? ' ' : *q;
+    preview[k] = '\0';
+    if (strlen(first) > 120) {           /* utf-8: back off a split sequence */
+        while (k > 0 && ((unsigned char)preview[k-1] & 0xC0) == 0x80) k--;
+        if (k > 0 && ((unsigned char)preview[k-1] & 0xC0) == 0xC0) k--;
+        preview[k] = '\0';
+        strcat(preview, "...");
+    }
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", localtime(&mtime));
+    size_t need = strlen(id) + strlen(what) + strlen(tag) + sizeof(preview) + 96;
+    char *line = malloc(need);
+    snprintf(line, need, "%s  %s  %s  %ld KB%s  %s\n", id, ts, what, (bytes + 1023) / 1024, tag, preview);
+    if (*n >= *cap) { *cap = *cap ? *cap * 2 : 32; *items = realloc(*items, *cap * sizeof(ListItem)); }
+    (*items)[(*n)++] = (ListItem){ mtime, line };
+}
+
+/* Claude Code conversations rendered by `import claude` (dream.cpp): their first
+ * lines carry the message count and first user message. */
+static void list_claude(const char *dir, ListItem **items, int *n, int *cap) {
+    char cdir[4096];
+    snprintf(cdir, sizeof(cdir), "%s/claude", dir);
+    DIR *d = opendir(cdir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        size_t nlen = strlen(ent->d_name);
+        if (nlen < 4 || strcmp(ent->d_name + nlen - 3, ".md") != 0) continue;
+        char path[4600];
+        snprintf(path, sizeof(path), "%s/%s", cdir, ent->d_name);
+        struct stat st;
+        FILE *f = fopen(path, "r");
+        if (!f || fstat(fileno(f), &st) != 0) { if (f) fclose(f); continue; }
+        char *line = NULL; size_t lcap = 0;
+        char msgs[48] = "claude", first[512] = "";
+        for (int i = 0; i < 3 && getline(&line, &lcap, f) != -1; i++) {
+            line[strcspn(line, "\n")] = '\0';
+            const char *m = strstr(line, "messages: ");
+            if (m) snprintf(msgs, sizeof(msgs), "%s msgs", m + 10);
+            if (strncmp(line, "first: ", 7) == 0) snprintf(first, sizeof(first), "%s", line + 7);
+        }
+        free(line);
+        fclose(f);
+        char id[256];
+        snprintf(id, sizeof(id), "%.*s", (int)(nlen - 3), ent->d_name);
+        list_push(items, n, cap, st.st_mtime, id, msgs, (long)st.st_size, "  (Claude Code)",
+                  first[0] ? first : "(no user message)");
+    }
+    closedir(d);
+}
+
+char *session_list_for_model(const char *dir, const char *current_path,
+                             long start, long count) {
+    SessionEntry *list = NULL;
+    int n = session_scan(dir, &list);
+    if (start < 1) start = 1;
+    if (count <= 0 || count > SESSION_LIST_PAGE) count = SESSION_LIST_PAGE;
+
+    ListItem *items = NULL;
+    int ni = 0, icap = 0;
+    for (int i = 0; i < n; i++) {
+        struct stat st;
+        if (stat(list[i].path, &st) != 0 || st.st_size == 0) continue;
+
+        int msgs = 0;
+        char *first_user = NULL;
+        FILE *f = fopen(list[i].path, "r");
+        if (f) {
+            char *line = NULL;
+            size_t line_cap = 0;
+            while (getline(&line, &line_cap, f) != -1) {
+                char *role = NULL, *content = NULL;
+                if (parse_session_line(line, &role, &content) != 0) continue;
+                msgs++;
+                if (!first_user && strcmp(role, "user") == 0) first_user = strdup(skip_date_stamp(content));
+                free(role); free(content);
+            }
+            free(line);
+            fclose(f);
+        }
+        if (msgs == 0) { free(first_user); continue; }
+        char what[32];
+        snprintf(what, sizeof(what), "%d msgs", msgs);
+        bool is_current = current_path && strcmp(current_path, list[i].path) == 0;
+        list_push(&items, &ni, &icap, list[i].mtime, list[i].id, what, (long)st.st_size,
+                  is_current ? "  (this session)" : "", first_user ? first_user : "(no user message)");
+        free(first_user);
+    }
+    session_entries_free(list, n);
+    list_claude(dir, &items, &ni, &icap);
+
+    if (ni == 0) {
+        free(items);
+        return strdup("No past sessions in this project.");
+    }
+    qsort(items, ni, sizeof(ListItem), list_item_desc);
+
+    StringBuf sb;
+    sb_init(&sb);
+    long shown = 0;
+    for (long i = start - 1; i < ni && shown < count; i++, shown++)
+        sb_append_str(&sb, items[i].line);
+    for (int i = 0; i < ni; i++) free(items[i].line);
+    free(items);
+
+    char tail[256];
+    long last = start + shown - 1;
+    if (last < ni)
+        snprintf(tail, sizeof(tail), "\nSessions %ld-%ld of %d, newest first. Read one with "
+                 "sessions id=<id>; older ones: sessions start=%ld\n", start, last, ni, last + 1);
+    else
+        snprintf(tail, sizeof(tail), "\nSessions %ld-%ld of %d, newest first. Read one with "
+                 "sessions id=<id>.\n", shown ? start : 0, last, ni);
+    sb_append_str(&sb, tail);
+    return sb_to_str(&sb);
+}
+
+/* Tool calls and results are stored as JSON objects inside the content string;
+ * unwrap them so the transcript reads as text, not as escaped JSON. */
+static void render_record(StringBuf *sb, const char *role, const char *content) {
+    if (strcmp(role, "tool_call") == 0) {
+        char *name = jx_get_string(content, "name");
+        const char *args = strstr(content, "\"arguments\":");
+        sb_append_str(sb, "## tool_call: ");
+        sb_append_str(sb, name ? name : "?");
+        sb_append_char(sb, '\n');
+        if (args) {
+            args += 12;
+            size_t alen = strlen(args);
+            if (alen > 0 && args[alen - 1] == '}') alen--;   /* the wrapper's brace */
+            sb_append(sb, args, alen);
+        } else {
+            sb_append_str(sb, content);
+        }
+        free(name);
+    } else if (strcmp(role, "tool_result") == 0) {
+        char *name = jx_get_string(content, "name");
+        char *body = jx_get_string(content, "content");
+        sb_append_str(sb, "## tool_result: ");
+        sb_append_str(sb, name ? name : "?");
+        sb_append_char(sb, '\n');
+        sb_append_str(sb, body ? body : content);
+        free(name); free(body);
+    } else {
+        sb_append_str(sb, "## ");
+        sb_append_str(sb, role);
+        sb_append_char(sb, '\n');
+        sb_append_str(sb, content);
+    }
+    sb_append_str(sb, "\n\n");
+}
+
+char *session_render_transcript(const char *dir, const char *id, char **err) {
+    *err = NULL;
+    /* A Claude Code conversation is already a transcript, rendered at import. */
+    if (id && strncmp(id, "claude-", 7) == 0) {
+        bool hex = id[7] != '\0';
+        for (const char *q = id + 7; hex && *q; q++)
+            if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || *q == '-')) hex = false;
+        size_t plen = strlen(dir) + strlen(id) + 16;
+        char *path = malloc(plen);
+        snprintf(path, plen, "%s/claude/%s.md", dir, id);
+        if (hex && access(path, R_OK) == 0) return path;
+        free(path);
+        *err = malloc(256);
+        snprintf(*err, 256, "Error: no Claude Code session '%.80s' in this project. "
+                 "Call sessions with no id to list them.", id);
+        return NULL;
+    }
+    bool ok = id && *id;
+    for (const char *q = id; ok && *q; q++)
+        if (!((*q >= '0' && *q <= '9') || *q == '-')) ok = false;
+    if (!ok) {
+        *err = strdup("Error: sessions id must be an id from the list, e.g. 20260911-143354. "
+                      "Call sessions with no id to list them.");
+        return NULL;
+    }
+
+    size_t plen = strlen(dir) + strlen(id) + 32;
+    char *log = malloc(plen);
+    snprintf(log, plen, "%s/%s.jsonl", dir, id);
+    FILE *f = fopen(log, "r");
+    if (!f) {
+        *err = malloc(256);
+        snprintf(*err, 256, "Error: no session '%s' in this project. "
+                 "Call sessions with no id to list them.", id);
+        free(log);
+        return NULL;
+    }
+
+    StringBuf sb;
+    sb_init(&sb);
+    char *line = NULL;
+    size_t line_cap = 0;
+    while (getline(&line, &line_cap, f) != -1) {
+        char *role = NULL, *content = NULL;
+        if (parse_session_line(line, &role, &content) != 0) continue;
+        if (strcmp(role, "system") != 0) render_record(&sb, role, content);
+        free(role); free(content);
+    }
+    free(line);
+    fclose(f);
+    free(log);
+
+    char *tdir = malloc(plen + 16);
+    snprintf(tdir, plen + 16, "%s/transcripts", dir);
+    char *out = malloc(plen + 32);
+    snprintf(out, plen + 32, "%s/%s.md", tdir, id);
+    FILE *o = (mkdir_p(tdir) == 0) ? fopen(out, "w") : NULL;
+    free(tdir);
+    if (!o) {
+        *err = strdup("Error: cannot write the session transcript.");
+        sb_free(&sb); free(out);
+        return NULL;
+    }
+    fwrite(sb.data ? sb.data : "", 1, sb.len, o);
+    fclose(o);
+    sb_free(&sb);
+    return out;
+}

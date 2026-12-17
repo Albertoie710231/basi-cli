@@ -38,6 +38,7 @@
 #include <vector>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -719,7 +720,7 @@ int cmd_review(int argc, char **argv) {
  * how the user wants to work. This copies the ones the user picks into BASI's
  * knowledge base (the pinned shelf docs_search already reads), and proposes the
  * "feedback" ones — rules about how to work — as lessons for `sleep review`.
- * Transcripts are not imported: hundreds of MB, mostly tool output. */
+ * Conversations are rendered separately for the `sessions` tool (below). */
 
 struct ClaudeNote {
     string file, id, name, description, type, body;   /* id = file stem: stable, filename-safe */
@@ -772,6 +773,125 @@ string claude_project_dir(const string &cwd) {
     return string(home ? home : ".") + "/.claude/projects/" + enc;
 }
 
+/* ── Claude Code conversations as BASI transcripts ───────────────────────────
+ * Claude Code logs each conversation as <project dir>/<uuid>.jsonl. Memory notes
+ * keep the conclusions; the exact commands and what they printed are only here.
+ * Each log is rendered to a plain-text transcript beside BASI's own sessions
+ * (<session dir>/claude/claude-<uuid>.md), which the agent's `sessions` tool
+ * lists and pages like any large document. Rendering happens at import, before
+ * the sandbox hides ~/.claude; the copy lives outside the project, so it never
+ * reaches git. Thinking blocks are signatures only and are dropped. */
+
+string claude_block_text(const json &c) {          /* a tool_result's content */
+    if (c.is_string()) return c.get<string>();
+    string out;
+    if (c.is_array())
+        for (auto &b : c) {
+            string t = b.value("type", "");
+            if (t == "text") out += b.value("text", "") + "\n";
+            else if (t == "image") out += "[image]\n";
+        }
+    return out;
+}
+
+string claude_stamp(const string &iso) {           /* 2026-09-11T19:30:22.941Z → 2026-09-11 19:30 UTC */
+    return iso.size() >= 16 ? iso.substr(0, 10) + " " + iso.substr(11, 5) + " UTC" : iso;
+}
+
+/* Renders one log; returns false when it holds no conversation. */
+bool render_claude_session(const string &src, const string &dst) {
+    std::ifstream in(src);
+    string line, body, first_user, started;
+    int msgs = 0;
+    while (std::getline(in, line)) {
+        json j = json::parse(line, nullptr, false);
+        if (j.is_discarded() || !j.is_object()) continue;
+        string type = j.value("type", "");
+        if ((type != "user" && type != "assistant") || j.value("isMeta", false) ||
+            j.value("isSidechain", false) || !j.contains("message"))
+            continue;
+        const json &m = j["message"];
+        if (!m.is_object() || !m.contains("content")) continue;
+        string when = claude_stamp(j.value("timestamp", ""));
+        if (started.empty()) started = when;
+        const json &c = m["content"];
+        auto turn = [&](const string &head, const string &text) {
+            body += "## " + head + " · " + when + "\n" + sanitize_utf8(text) + "\n\n";
+            msgs++;
+        };
+        if (c.is_string()) {
+            if (type == "user" && first_user.empty()) first_user = c.get<string>();
+            turn(type, c.get<string>());
+            continue;
+        }
+        if (!c.is_array()) continue;
+        for (auto &b : c) {
+            string bt = b.value("type", "");
+            if (bt == "text") {
+                string t = b.value("text", "");
+                if (type == "user" && first_user.empty()) first_user = t;
+                turn(type, t);
+            } else if (bt == "thinking") {
+                string t = b.value("thinking", "");
+                if (!t.empty()) turn("thinking", t);
+            } else if (bt == "tool_use") {
+                const json in_ = b.value("input", json::object());
+                /* A command is shown verbatim, so it can be copied and rerun. */
+                string t = in_.contains("command") && in_["command"].is_string()
+                               ? in_["command"].get<string>() : in_.dump(1);
+                turn("tool_call: " + b.value("name", "?"), t);
+            } else if (bt == "tool_result") {
+                turn(b.value("is_error", false) ? "tool_result (error)" : "tool_result",
+                     claude_block_text(b.value("content", json())));
+            } else if (bt == "image") {
+                turn(type, "[image]");
+            }
+        }
+    }
+    if (msgs == 0) return false;
+    for (char &ch : first_user) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    string id = src.substr(src.rfind('/') + 1);
+    id = id.substr(0, id.size() - 6);
+    std::ofstream(dst, std::ios::trunc)
+        << "# Claude Code session " << id << "\n"
+        << "started: " << started << " · messages: " << msgs << "\n"
+        << "first: " << sanitize_utf8(first_user.substr(0, 200)) << "\n\n" << body;
+    struct stat st;                                  /* sort among BASI's sessions by when it happened */
+    if (stat(src.c_str(), &st) == 0) {
+        struct timespec ts[2] = {st.st_mtim, st.st_mtim};
+        utimensat(AT_FDCWD, dst.c_str(), ts, 0);
+    }
+    return true;
+}
+
+struct ClaudeSessions { int total = 0, pending = 0; };
+
+/* Counts the Claude Code logs for this folder, and with `write` renders every one
+ * that is new or has grown since it was last rendered. */
+ClaudeSessions claude_sessions(const string &cdir, bool write) {
+    ClaudeSessions r;
+    char *sd = session_dir_path();
+    if (!sd) return r;
+    string out_dir = string(sd) + "/claude";
+    free(sd);
+    DIR *d = opendir(cdir.c_str());
+    if (!d) return r;
+    if (write) mkdir_p(out_dir.c_str());
+    while (dirent *de = readdir(d)) {
+        string f = de->d_name;
+        if (f.size() <= 6 || f.substr(f.size() - 6) != ".jsonl") continue;
+        string src = cdir + "/" + f, dst = out_dir + "/claude-" + f.substr(0, f.size() - 6) + ".md";
+        struct stat a, b;
+        if (stat(src.c_str(), &a) != 0 || a.st_size == 0) continue;
+        r.total++;
+        if (stat(dst.c_str(), &b) == 0 && b.st_mtime >= a.st_mtime) continue;
+        if (write) render_claude_session(src, dst);
+        r.pending++;
+    }
+    closedir(d);
+    return r;
+}
+
 std::set<int> parse_selection(const string &in, int n) {
     std::set<int> out;
     string tok;
@@ -789,12 +909,13 @@ std::set<int> parse_selection(const string &in, int n) {
 extern "C" int dream_import_claude(int argc, char **argv) {
     char cwdb[4096]; string cwd = getcwd(cwdb, sizeof cwdb) ? cwdb : ".";
     string dir = claude_project_dir(cwd) + "/memory";
-    bool list = false, all = false, quiet = false;
+    bool list = false, all = false, quiet = false, no_sessions = false;
     vector<string> names;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) list = true;
         else if (!strcmp(argv[i], "--all")) all = true;
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
+        else if (!strcmp(argv[i], "--no-sessions")) no_sessions = true;
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) dir = argv[++i];
         else if (argv[i][0] != '-') names.push_back(argv[i]);
     }
@@ -813,11 +934,24 @@ extern "C" int dream_import_claude(int argc, char **argv) {
             if (parse_claude_note(dir + "/" + f, n)) notes.push_back(n);
         }
     }
+    /* Conversations are rendered whole, not picked: the point is to find a
+       detail nobody knew to ask for when importing. */
+    string cdir = dir.substr(0, dir.rfind('/'));
+    ClaudeSessions cs = list ? claude_sessions(cdir, false) : ClaudeSessions{};
+    if (!list && !no_sessions) {
+        cs = claude_sessions(cdir, true);
+        if (cs.total)
+            printf("%d of %d Claude Code conversation(s) rendered for BASI's sessions tool%s\n",
+                   cs.pending, cs.total, cs.pending ? "" : " (all up to date)");
+    }
     if (notes.empty()) {
+        if (cs.total) return 0;
         fprintf(stderr, "No Claude Code memory for this project at %s\n"
                         "  (use --from <dir> to point at another memory folder)\n", dir.c_str());
         return 1;
     }
+    if (list && cs.total)
+        printf("Claude Code conversations: %d (%d not yet rendered for BASI)\n", cs.total, cs.pending);
 
     const string dest_dir = ".basi/knowledge/pinned";
     auto dest_of = [&](const ClaudeNote &n) { return dest_dir + "/claude-" + n.id + ".md"; };
@@ -904,9 +1038,13 @@ extern "C" int dream_import_claude(int argc, char **argv) {
  * .basi/claude-import; "not now" asks again next session. */
 extern "C" void dream_offer_claude_import(void) {
     string pref = read_file(".basi/claude-import");
+    pref = pref.substr(0, pref.find('\n'));          /* the answer; the rest is comments */
     if (pref.find("never") != string::npos) return;
     char cwdb[4096];
     if (!getcwd(cwdb, sizeof cwdb)) return;
+    /* After a yes, conversations stay current without asking: Claude Code keeps
+       appending to them, so asking would come back at every start. */
+    if (pref.find("yes") != string::npos) claude_sessions(claude_project_dir(cwdb), true);
     string dir = claude_project_dir(cwdb) + "/memory";
     int total = 0, pending = 0;
     if (DIR *d = opendir(dir.c_str())) {
@@ -921,11 +1059,15 @@ extern "C" void dream_offer_claude_import(void) {
         }
         closedir(d);
     }
-    if (pending == 0) return;
-    printf("\033[36mClaude Code has %d memory note%s for this project, %d not in BASI yet.\033[0m\n"
-           "\033[90m  (%s — imported into .basi/knowledge, git-ignored; BASI reads them through docs_search)\033[0m\n"
+    ClaudeSessions cs = claude_sessions(claude_project_dir(cwdb), false);
+    if (pending == 0 && cs.pending == 0) return;
+    printf("\033[36mClaude Code has %d memory note%s and %d conversation%s for this project; "
+           "%d note%s and %d conversation%s not in BASI yet.\033[0m\n"
+           "\033[90m  (notes → .basi/knowledge, git-ignored, read through docs_search; conversations →\n"
+           "   transcripts outside the project, read through the sessions tool)\033[0m\n"
            "Import them? [Y]es / [n]ot now / ne[v]er for this project: ",
-           total, total == 1 ? "" : "s", pending, dir.c_str());
+           total, total == 1 ? "" : "s", cs.total, cs.total == 1 ? "" : "s",
+           pending, pending == 1 ? "" : "s", cs.pending, cs.pending == 1 ? "" : "s");
     fflush(stdout);
     char buf[32];
     if (!fgets(buf, sizeof buf, stdin)) return;
@@ -941,6 +1083,11 @@ extern "C" void dream_offer_claude_import(void) {
     if (c == 'n') { printf("\033[90mNot now — I'll ask next time.\033[0m\n\n"); return; }
     const char *av[] = {"basi-cli", "import", "claude", "--all", "--quiet"};
     dream_import_claude(5, (char **)av);
+    mkdir_p(".basi");
+    std::ofstream(".basi/claude-import", std::ios::trunc)
+        << "yes\n# written by BASI: Claude Code conversations here are kept current for the\n"
+           "# sessions tool. Change the first line to never to stop; delete this file to\n"
+           "# be asked again.\n";
     printf("\n");
 }
 

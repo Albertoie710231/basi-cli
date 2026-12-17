@@ -49,6 +49,10 @@ static const BasiToolDef TOOLS[] = {
       OBJ(STR("url", "The URL to fetch (http/https)"), "[\"url\"]") },
     { "readfile", "Read a local document (pdf/docx/odt/epub/text). Only when the user gave a concrete path.",
       OBJ(STR("path", "Path to the local document") "," STR("regex", "Optional regex to narrow output"), "[\"path\"]") },
+    { "sessions", "Past conversations in this project, read like any large document. Without id, lists them (id, date, size, first message); with id, returns that session's transcript as a window of lines with a footer telling you how to read the next one. Use when the user refers to earlier work, a previous session, or something discussed before.",
+      OBJ(STR("id", "Session id from the list (optional; omit to list)") ","
+          INT("start", "1-based line of the transcript, or entry of the list, to start at (optional)") ","
+          INT("count", "number of lines or entries (optional)"), "[]") },
     { "docs_toc", "List every document in the project knowledge base (no bodies).", "{}" },
     { "docs_get", "Read one knowledge-base document or section by its path[#anchor].",
       OBJ(STR("path", "Document path as shown by docs_toc, optionally with #anchor"), "[\"path\"]") },
@@ -214,6 +218,17 @@ char *basi_build_command(const char *name, const char *args) {
         sb_append_str(&sb, "readfile");
         append_arg(&sb, args, "path", false);
         append_arg(&sb, args, "regex", true);
+    } else if (strcmp(name, "sessions") == 0) {
+        char *id = jx_get_string(args, "id");
+        long start = jx_get_int(args, "start"), count = jx_get_int(args, "count");
+        sb_append_str(&sb, "sessions");
+        if (id && *id) { sb_append_char(&sb, ' '); sb_append_str(&sb, id); }
+        else if (start > 0 || count > 0) sb_append_str(&sb, " -");   /* list, paged */
+        free(id);
+        if (start > 0 || count > 0) {
+            char b[64]; snprintf(b, sizeof(b), " %ld %ld", start > 0 ? start : 1, count);
+            sb_append_str(&sb, b);
+        }
     } else if (strcmp(name, "docs_toc") == 0) {
         sb_append_str(&sb, "docs_toc");
     } else if (strcmp(name, "docs_get") == 0) {
