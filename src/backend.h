@@ -82,6 +82,11 @@ int backend_probe(const Backend *b, char *err, size_t errn);
  * the environment is inherited). Returns "" when nothing specific applies. */
 const char *backend_probe_hint(const Backend *b, const char *err);
 
+/* 1 when this llama-server binary fails to load only for want of the oneAPI
+ * runtime (a SYCL build started outside `source setvars.sh`), and setvars.sh is
+ * installed: the generated launch script then sources it itself. */
+int backend_bin_needs_oneapi(const char *server_bin);
+
 /* Path of the config file (XDG-aware), for diagnostics. */
 void backend_config_path(char *out, size_t n);
 

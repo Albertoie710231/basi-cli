@@ -91,6 +91,9 @@ int srvgen_script_backend_matches(const char *path, const char *backend_name);
 
 /* 1 if `path`'s exec line references `server_bin`. Lets a reused script that was
  * hand-edited to a different binary be reported rather than silently obeyed. */
+/* Insert the oneAPI env line before the script's `exec`, keeping everything else. */
+int srvgen_script_add_oneapi(const char *path);
+
 int srvgen_script_uses_bin(const char *path, const char *server_bin);
 
 /* Read the -ngl / -c the script will ACTUALLY run with (each left untouched if

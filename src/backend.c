@@ -132,9 +132,43 @@ const Backend *backend_active(void) {
     /* 3. The picker's choice / the saved `backend=` line. */
     if (g_sel[0] && (b = backend_get(g_sel)) != NULL) return b;
 
-    /* 4. Vulkan runs anywhere, so it is the compatibility default. */
+    /* 4. The first declared backend that can run here, in the config's order: the
+     *    user lists the one they want first (on the B580, SYCL: ~3x Vulkan prefill,
+     *    58 vs 37 tok/s decode on Qwen4). One that only lacks the oneAPI env counts,
+     *    since the launch script sources it (backend_bin_needs_oneapi). Probed once.
+     * 5. Vulkan runs anywhere, so it is the compatibility fallback. */
+    static const Backend *first_ok = NULL;
+    static int searched = 0;
+    if (!searched) {
+        searched = 1;
+        for (int i = 0; i < g_n && !first_ok; i++) {
+            char err[400];
+            if (backend_probe(&g_list[i], err, sizeof err) == 0 ||
+                backend_bin_needs_oneapi(g_list[i].server_bin))
+                first_ok = &g_list[i];
+        }
+    }
+    if (first_ok) return first_ok;
     if ((b = backend_get("vulkan")) != NULL) return b;
     return &g_list[0];
+}
+
+int backend_bin_needs_oneapi(const char *server_bin) {
+    if (!server_bin || !*server_bin) return 0;
+    static char last_bin[512] = "";
+    static int  last_ans = 0;
+    if (strcmp(last_bin, server_bin) == 0) return last_ans;
+    Backend tmp;
+    memset(&tmp, 0, sizeof tmp);
+    snprintf(tmp.server_bin, sizeof tmp.server_bin, "%s", server_bin);
+    char err[400];
+    int ans = 0;
+    if (backend_probe(&tmp, err, sizeof err) != 0 &&
+        strcmp(backend_probe_hint(&tmp, err), "source /opt/intel/oneapi/setvars.sh") == 0)
+        ans = 1;
+    snprintf(last_bin, sizeof last_bin, "%s", server_bin);
+    last_ans = ans;
+    return ans;
 }
 
 const char *backend_probe_hint(const Backend *b, const char *err) {
@@ -150,7 +184,7 @@ const char *backend_probe_hint(const Backend *b, const char *err) {
      * is one of these names, and the fix is the env script. These come from ld.so,
      * which is not localized, so matching them is safe. */
     static const char *intel_libs[] = { "libsvml", "libimf", "libintlc", "libirng",
-                                        "libsycl", "libur_", "libOpenCL" };
+                                        "libsycl", "libur_", "libOpenCL", "libdnnl", "libmkl" };
     for (size_t i = 0; i < sizeof intel_libs / sizeof *intel_libs; i++) {
         if (strstr(err, intel_libs[i])) {
             static const char *setvars = "/opt/intel/oneapi/setvars.sh";

@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -24,6 +25,7 @@
 #include "srvgen.h"
 #include "srvchat.h"
 #include "bestof.h"
+#include "sampling.h"  /* the model's own recommended temperature */
 #include "backend.h"   /* the BACKEND row's candidates */
 #include "ggufkv.h"    /* gguf_is_ple_table — hide PLE tables from the picker */
 #include "vramobs.h"   /* measured VRAM, when this model has launched before */
@@ -384,6 +386,10 @@ typedef struct {
     int n_embd;        /* <arch>.embedding_length       */
     int n_head;        /* <arch>.attention.head_count   */
     int n_head_kv;     /* <arch>.attention.head_count_kv scalar (0 if array/absent) */
+    /* <arch>.full_attention_interval: hybrid models (Qwen3.5+/Qwen4: linear-attention
+     * blocks with a full-attention layer every Nth) keep a KV cache only on those
+     * layers. 0 = every layer has one. */
+    int full_attn_interval;
 
     /* Explicit KV head dimensions. When present (e.g. Gemma, DeepSeek) these
      * override the head_dim = n_embd/n_head assumption, which is otherwise
@@ -522,6 +528,7 @@ static GGUFArch read_gguf_arch(const char *path) {
             else if (key_suffix_is(key, ".block_count"))                r.n_layers    = (int)val;
             else if (key_suffix_is(key, ".embedding_length"))           r.n_embd      = (int)val;
             else if (key_suffix_is(key, ".attention.head_count_kv"))    r.n_head_kv   = (int)val;
+            else if (key_suffix_is(key, ".full_attention_interval"))     r.full_attn_interval = (int)val;
             else if (key_suffix_is(key, ".attention.head_count"))       r.n_head      = (int)val;
             else if (key_suffix_is(key, ".attention.key_length_swa"))   r.key_length_swa   = (int)val;
             else if (key_suffix_is(key, ".attention.value_length_swa")) r.value_length_swa = (int)val;
@@ -808,6 +815,13 @@ static MemorySplit estimate_memory(double file_size_mb, GGUFArch arch,
 
         if (kdim_full > 0) {
             for (int i = 0; i < total_layers; i++) {
+                /* Hybrid model: only every Nth layer attends over the context
+                 * (llama.cpp: layer il is full attention when (il+1) % N == 0); the
+                 * rest keep a small fixed recurrent state, not a KV cache. Counting
+                 * KV on all 41 layers of Qwen4 overstated it 4x: at 128k the
+                 * picker auto-fit stopped at 24/41 layers claiming 8.9 GB. */
+                if (arch.full_attn_interval > 1 && (i + 1) % arch.full_attn_interval != 0)
+                    continue;
                 int kvh = arch.head_kv_per_layer ? arch.head_kv_per_layer[i] : scalar_kv;
                 if (kvh <= 0) kvh = scalar_kv;
                 bool swa = arch.is_swa_per_layer ? arch.is_swa_per_layer[i] : false;
@@ -1089,7 +1103,8 @@ LaunchConfig pick_model(const PickerRemote *remote) {
     int model_sel = 0;
     int gpu_setting = GPU_LAYER_AUTO;  /* -1 = auto, else absolute layer count */
     int ctx_val = CTX_DEFAULT;     /* free slider value */
-    int temp_idx = 4;              /* default: 0.4 */
+    int temp_idx = 4;              /* BASI's generic 0.4, until a model says otherwise */
+    int temp_touched = 0, temp_for_model = -1;   /* follow the model until adjusted */
     /* llama-server launch flags (baked into .basi/run-llama-server.sh). Until the
        user toggles them, they auto-follow the selected model's MTP-ness (an MTP
        head gives lossless spec-decode); spec is forced off for a non-MTP model
@@ -1284,7 +1299,23 @@ LaunchConfig pick_model(const PickerRemote *remote) {
             }
         }
 
-        /* Temperature */
+        /* Temperature: start at the model's own recommendation (GGUF
+           general.sampling.temp or the per-model sampling file), not BASI's generic
+           0.4. The picker's value overrides the profile at launch, so a 0.4 shown
+           here ran Qwen4 at 0.4 against its card's 1.0. */
+        if (!temp_touched && temp_for_model != model_sel) {
+            temp_for_model = model_sel;
+            SamplingProfile prof;
+            if (sampling_profile_for(models[model_sel], &prof) > 0 && prof.temperature >= 0) {
+                int best = 0;
+                for (int t = 1; t < N_TEMP_OPTS; t++)
+                    if (fabs(temp_opts[t] - prof.temperature) < fabs(temp_opts[best] - prof.temperature))
+                        best = t;
+                temp_idx = best;
+            } else {
+                temp_idx = 4;
+            }
+        }
         printf("%s TEMPERATURE   \033[1m%-6.1f\033[0m",
                section == SECTION_TEMP ? "\033[1;33m▸" : "  \033[90m",
                temp_opts[temp_idx]);
@@ -1305,7 +1336,7 @@ LaunchConfig pick_model(const PickerRemote *remote) {
 
         printf("%s FLASH-ATTN    \033[1m%s\033[0m",
                section == SECTION_FA ? "\033[1;33m▸" : "  \033[90m",
-               fa_on ? "on" : "off");
+               fa_on ? "on" : "auto (server decides)");
         if (section == SECTION_FA) printf("  \033[90m← →\033[0m");
         printf("\033[0m\n");
 
@@ -1404,7 +1435,7 @@ LaunchConfig pick_model(const PickerRemote *remote) {
                         ctx_val += CTX_STEP;
                         if (ctx_val > mc) ctx_val = mc;
                     }
-                    if (section == SECTION_TEMP && temp_idx < N_TEMP_OPTS - 1) temp_idx++;
+                    if (section == SECTION_TEMP && temp_idx < N_TEMP_OPTS - 1) { temp_idx++; temp_touched = 1; }
                     if (section == SECTION_SPEC && cur_mtp) { spec_on = 1; spec_touched = 1; }
                     if (section == SECTION_FA) { fa_on = 1; fa_touched = 1; }
                     if (section == SECTION_BACKEND && backend_sel < n_backends - 1) backend_sel++;
@@ -1415,7 +1446,7 @@ LaunchConfig pick_model(const PickerRemote *remote) {
                         ctx_val -= CTX_STEP;
                         if (ctx_val < CTX_MIN) ctx_val = CTX_MIN;
                     }
-                    if (section == SECTION_TEMP && temp_idx > 0) temp_idx--;
+                    if (section == SECTION_TEMP && temp_idx > 0) { temp_idx--; temp_touched = 1; }
                     if (section == SECTION_SPEC) { spec_on = 0; spec_touched = 1; }
                     if (section == SECTION_FA) { fa_on = 0; fa_touched = 1; }
                     if (section == SECTION_BACKEND && backend_sel > 0) backend_sel--;

@@ -241,6 +241,10 @@ int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path) {
     if (cfg->backend_name && *cfg->backend_name)
         fprintf(f, "# BASI-BACKEND: %s\n", cfg->backend_name);
     fprintf(f, "\n");
+    /* A SYCL build cannot even load outside the oneAPI env, and a desktop shell
+     * rarely has it; source it here so picking SYCL just works. */
+    if (backend_bin_needs_oneapi(bin))
+        fprintf(f, ". /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1\n\n");
     fprintf(f, "exec \"%s\" \\\n", bin);
     fprintf(f, "  -m \"%s\" \\\n", model);
     /* ngl < 0: leave -ngl out so llama-server's --fit (on by default) picks the
@@ -525,4 +529,30 @@ void srvgen_selftest(const char *model_path, int ngl, int ctx) {
     free(txt);
     srvgen_kill(pid);
     fprintf(stderr, "[srv] server killed. done.\n");
+}
+
+int srvgen_script_add_oneapi(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char *buf = NULL; size_t cap = 0, len = 0;
+    char line[4096];
+    int added = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        const char *ins = (!added && strncmp(line, "exec ", 5) == 0)
+                          ? ". /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1\n\n" : "";
+        size_t m = strlen(ins);
+        if (len + n + m + 1 > cap) { cap = (len + n + m + 1) * 2; buf = (char *) realloc(buf, cap); }
+        memcpy(buf + len, ins, m); len += m;
+        memcpy(buf + len, line, n); len += n;
+        if (m) added = 1;
+    }
+    fclose(f);
+    if (!added) { free(buf); return -1; }
+    f = fopen(path, "w");
+    if (!f) { free(buf); return -1; }
+    fwrite(buf, 1, len, f);
+    fclose(f);
+    free(buf);
+    return 0;
 }

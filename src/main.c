@@ -5700,7 +5700,22 @@ int main(int argc, char **argv) {
             .backend_name = bk->name, .extra_flags = bk->extra_flags,
             .ple_path = cli.ple,
         };
-        if (srvgen_script_matches(script, model_path) &&
+        /* Settings just chosen in the picker are the user's latest word: the old
+           script (same model + backend) used to win, so a 128k pick launched with the
+           script's stale -c 8192 and no oneAPI line. Regenerate, keeping a .bak of
+           the old one in case it held hand edits. */
+        const bool picker_chose = (picker_cpumoe >= 0);
+        if (picker_chose && access(script, F_OK) == 0) {
+            char bak[256];
+            snprintf(bak, sizeof bak, "%s.bak", script);
+            rename(script, bak);
+        }
+        /* A reused script for a SYCL binary that cannot load without oneAPI gets the
+           env line it lacks, in place, so hand edits survive. */
+        if (!picker_chose && srvgen_script_matches(script, model_path) &&
+            backend_bin_needs_oneapi(sbin) && !script_has_flag(script, "setvars.sh"))
+            srvgen_script_add_oneapi(script);
+        if (!picker_chose && srvgen_script_matches(script, model_path) &&
             srvgen_script_backend_matches(script, bk->name)) {
             fprintf(stderr, "\033[90m[server mode] using launch script %s (edit it to change flags)\033[0m\n", script);
             /* The script wins over a tune record (it may hold hand edits), so say when
@@ -5745,7 +5760,18 @@ int main(int argc, char **argv) {
            hand-edited script is honored, and was already reported above). */
         if (srvgen_script_uses_bin(script, sbin)) {
             char berr[400];
-            if (backend_probe(bk, berr, sizeof berr) != 0) {
+            /* A SYCL build that only lacks the oneAPI env is fine when the script
+               sources setvars.sh itself (srvgen writes that line for such a binary);
+               an older or hand-edited script without it still gets the error. */
+            bool script_sources_oneapi = false;
+            if (FILE *sf = fopen(script, "r")) {
+                char ln[512];
+                while (fgets(ln, sizeof ln, sf))
+                    if (strstr(ln, "setvars.sh") && ln[0] != '#') { script_sources_oneapi = true; break; }
+                fclose(sf);
+            }
+            if (backend_probe(bk, berr, sizeof berr) != 0 &&
+                !(script_sources_oneapi && backend_bin_needs_oneapi(bk->server_bin))) {
                 fprintf(stderr, "\033[1;31mError: backend '%s' cannot run in this environment.\033[0m\n",
                         bk->name);
                 fprintf(stderr, "  %s\n", berr);
