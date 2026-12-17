@@ -243,7 +243,10 @@ int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path) {
     fprintf(f, "\n");
     fprintf(f, "exec \"%s\" \\\n", bin);
     fprintf(f, "  -m \"%s\" \\\n", model);
-    fprintf(f, "  -ngl %d -c %d \\\n", cfg->ngl, cfg->ctx);
+    /* ngl < 0: leave -ngl out so llama-server's --fit (on by default) picks the
+     * GPU/RAM split itself — an explicit -ngl switches the fit off. */
+    if (cfg->ngl >= 0) fprintf(f, "  -ngl %d -c %d \\\n", cfg->ngl, cfg->ctx);
+    else               fprintf(f, "  -c %d \\\n", cfg->ctx);
     /* Vision, when the model brought a projector. Without this llama-server
      * rejects every image outright and the agent's view_image dies mid-turn. */
     {
@@ -272,6 +275,7 @@ int srvgen_write_launch_script(const SrvLaunch *cfg, const char *path) {
     /* --kv-unified keeps each slot at the FULL -c; without it -c is split N ways. */
     if (cfg->n_parallel > 1) fprintf(f, " \\\n  -np %d --kv-unified", cfg->n_parallel);
     if (cfg->flash_attn) fprintf(f, " \\\n  -fa on");
+    else if (cfg->fa_off) fprintf(f, " \\\n  -fa off");
     if (cfg->spec_type && *cfg->spec_type)
         fprintf(f, " \\\n  --spec-type %s --spec-draft-n-max %d", cfg->spec_type, cfg->spec_nmax);
     if (cfg->jinja) fprintf(f, " \\\n  --jinja");

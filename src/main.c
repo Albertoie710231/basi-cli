@@ -58,6 +58,7 @@
 #include "helpparse.h"
 #include "hwinfo.h"    /* hw_probe — live VRAM, to check the estimate against reality */
 #include "vramobs.h"
+#include "tune.h"      /* basi-cli tune — measured MTP x flash-attn verdict per model */
 
 /* MAX_TOKENS, CONTEXT_SIZE → globals.h */
 #define MAX_FILE_TOKENS     2000
@@ -89,6 +90,8 @@ static const char *SYSTEM_PROMPT_FMT =
     "- grep -n <pattern> <file> : Search with line numbers\n"
     "- grep -C <N> <pattern> <file> : Search with N lines of context\n"
     "- wc <file> : Count lines, words, characters\n"
+    "- sessions [id|-] [start] [count] : Past conversations in this project. No id (or -) lists them; an id\n"
+    "                returns that session's transcript, paged like read\n"
     "\n"
     "CODE TOOL (C only, requires clangd):\n"
     "- code_context <file> <symbol> : Returns ONLY clangd's structural info (signature, type, doc) for a symbol. EXACTLY two whitespace-separated arguments — no colons, no line numbers. The symbol must be a top-level identifier (function, typedef, global). Output is fenced between '=== begin clangd ===' and '=== end clangd ===' — quote that block verbatim if asked, do NOT paraphrase surrounding code as 'clangd output'. Use grep -C separately if you also want to see the code.\n"
@@ -800,6 +803,35 @@ static char *read_file_window(const char *filepath, long start, long count) {
     return sb_to_str(&out);
 }
 
+/* The live session's log, so `sessions` can mark it in the list. NULL for a
+ * one-shot run that keeps no log. */
+static const char *g_session_path = NULL;
+
+/* sessions [id] [start] [count]: past sessions of this project, read like any
+ * large document. No id lists them (paged by start/count); an id renders that log to a plain-text
+ * transcript and returns a window of it through read_file_window, so paging,
+ * the footer, the tool-result cap and the re-read dedup all work as for a file,
+ * and read/grep reach the transcript by the path in the header. */
+static char *execute_sessions(const char *id, long start, long count) {
+    char *dir = session_dir_path();
+    if (!dir) return strdup("Error: no session directory for this project.");
+    char *r;
+    if (!id || !*id) {
+        r = session_list_for_model(dir, g_session_path, start, count);
+    } else {
+        char *err = NULL;
+        char *path = session_render_transcript(dir, id, &err);
+        if (path) {
+            r = read_file_window(path, start, count);
+            free(path);
+        } else {
+            r = err;
+        }
+    }
+    free(dir);
+    return r;
+}
+
 /* djb2 hash of a tool result, for the re-read dedup: a tool call that returns bytes
    IDENTICAL to a prior result gave the model no new information, so it is a flail (a
    phase measured re-reading .basi/findings.md 8 times without ever acting). */
@@ -1335,7 +1367,7 @@ static char *execute_tool(const char *command) {
     /* Whitelist check */
     static const char *allowed[] = {
         "read", "head", "tail", "grep", "wc", "cat",
-        "web_search", "web_fetch", "readfile", NULL
+        "web_search", "web_fetch", "readfile", "sessions", NULL
     };
     bool is_allowed = false;
     for (const char **a = allowed; *a; a++) {
@@ -1344,7 +1376,7 @@ static char *execute_tool(const char *command) {
     if (!is_allowed) {
         char *msg = malloc(256);
         snprintf(msg, 256,
-            "Error: Command '%s' not allowed. Use: read, head, tail, grep, wc, bash, edit, scaffold, code_context, web_search, web_fetch, readfile", cmd);
+            "Error: Command '%s' not allowed. Use: read, head, tail, grep, wc, bash, edit, scaffold, code_context, web_search, web_fetch, readfile, sessions", cmd);
         arglist_free(&al);
         return msg;
     }
@@ -1385,6 +1417,16 @@ static char *execute_tool(const char *command) {
                           "Example: web_fetch \"https://arxiv.org/abs/1706.03762\"");
         }
         char *result = execute_web_fetch(al.args[1]);
+        arglist_free(&al);
+        return result;
+    }
+
+    if (strcmp(cmd, "sessions") == 0) {
+        /* "-" stands for no id, so the list can be paged: sessions - 31 */
+        const char *id = (al.count >= 2 && strcmp(al.args[1], "-") != 0) ? al.args[1] : NULL;
+        long start = (al.count >= 3) ? atol(al.args[2]) : 0;
+        long count = (al.count >= 4) ? atol(al.args[3]) : 0;
+        char *result = execute_sessions(id, start, count);
         arglist_free(&al);
         return result;
     }
@@ -1742,7 +1784,8 @@ static char *execute_tool_native(const char *name, const char *args_json) {
                   strcmp(name, "tail") == 0  || strcmp(name, "grep") == 0 ||
                   strcmp(name, "wc")   == 0  || strcmp(name, "web_search") == 0 ||
                   strcmp(name, "web_fetch") == 0 || strcmp(name, "readfile") == 0 ||
-                  strcmp(name, "symbols") == 0 || strcmp(name, "view_image") == 0;
+                  strcmp(name, "symbols") == 0 || strcmp(name, "view_image") == 0 ||
+                  strcmp(name, "sessions") == 0;
 
     if (!direct) {
         char *cmd = basi_build_command(name, args_json);
@@ -1774,6 +1817,13 @@ static char *execute_tool_native(const char *name, const char *args_json) {
         long count = jx_get_int(args_json, "count");   /* 0 if absent */
         char *r = read_file_window(file, start, count);
         free(file);
+        return r;
+    }
+    if (strcmp(name, "sessions") == 0) {
+        char *id = jx_get_string(args_json, "id");     /* may be NULL: list */
+        char *r = execute_sessions(id, jx_get_int(args_json, "start"),
+                                   jx_get_int(args_json, "count"));
+        free(id);
         return r;
     }
     if (strcmp(name, "view_image") == 0) {
@@ -3611,9 +3661,10 @@ static void handle_slash_command(char *user_input,
                     "                        copy a markdown file into ./.basi/knowledge/\n"
                     "  basi-cli telemetry [off|on|show|purge]\n"
                     "                        LOCAL usage stats: status, stop/resume, view, delete\n"
-                    "  basi-cli import claude [--list|--all|<name>…]\n"
+                    "  basi-cli import claude [--list|--all|--no-sessions|<name>…]\n"
                     "                        copy this project's Claude Code memory notes into\n"
-                    "                        .basi/knowledge (git-ignored); feedback → lesson proposals\n"
+                    "                        .basi/knowledge (git-ignored); feedback → lesson proposals;\n"
+                    "                        its conversations → transcripts the sessions tool reads\n"
                     "  basi-cli sleep [review|show|--dry-run]\n"
                     "                        learn lessons from this project's past sessions;\n"
                     "                        you review them before BASI uses them\n"
@@ -4897,6 +4948,95 @@ static void run_agentic_turn(char *user_input,
     #undef ADD_MESSAGE
 }
 
+/* Does a launch script pass `flag` on a non-comment line? */
+static int script_has_flag(const char *path, const char *flag) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[2048]; int hit = 0;
+    while (!hit && fgets(line, sizeof line, f))
+        if (line[0] != '#' && strstr(line, flag)) hit = 1;
+    fclose(f);
+    return hit;
+}
+
+/* `basi-cli tune [model.gguf] [-c N] [-ngl N] [--reps N] [--quick]` — measure the
+   fastest MTP x flash-attn config for a model on this computer and record it in
+   ~/.config/basi-cli/tuned, which the launch path then applies. See tune.h. */
+static int tune_cmd(int argc, char **argv) {
+    const char *model = NULL; int ngl = -1, ctx = 0;
+    TuneOpts o = {0};
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            printf("usage: basi-cli tune [model.gguf] [-c ctx] [-ngl n] [--reps n] [--quick]\n"
+                   "  Launches llama-server once per config (MTP on/off x flash-attn on/off),\n"
+                   "  times BASI's real first request plus a ~12k-token deep variant, and saves\n"
+                   "  the fastest to ~/.config/basi-cli/tuned. Defaults: the saved default model,\n"
+                   "  the active backend, -c %d, 3 timed requests per depth after one warm-up.\n"
+                   "  --quick skips the deep variant (faster, but blind to long-context losses).\n",
+                   CONTEXT_SIZE);
+            return 0;
+        }
+        else if (!strcmp(a, "-m") && i + 1 < argc)                              model = argv[++i];
+        else if ((!strcmp(a, "-c") || !strcmp(a, "--ctx")) && i + 1 < argc)    ctx = atoi(argv[++i]);
+        else if ((!strcmp(a, "-ngl") || !strcmp(a, "--ngl")) && i + 1 < argc) ngl = atoi(argv[++i]);
+        else if (!strcmp(a, "--reps") && i + 1 < argc)                          o.reps = atoi(argv[++i]);
+        else if (!strcmp(a, "--quick"))                                         o.quick = 1;
+        else if (a[0] != '-' && !model)                                          model = a;
+        else { fprintf(stderr, "tune: unknown option '%s' (see basi-cli tune --help)\n", a); return 2; }
+    }
+    static char defp[1100];
+    int dngl = 99, dctx = 0, from_default = 0;
+    if (!model && load_default_model(defp, sizeof defp, &dngl, &dctx)) { model = defp; from_default = 1; }
+    if (!model && getenv("BASI_MODEL")) model = getenv("BASI_MODEL");
+    if (!model) { fprintf(stderr, "tune: no model — pass a .gguf path\n"); return 2; }
+    if (access(model, R_OK) != 0) { fprintf(stderr, "tune: cannot read %s\n", model); return 2; }
+    /* No -ngl given: let llama-server's --fit choose the offload. A fixed -ngl 99 fails
+       outright on a model bigger than VRAM (Inkling-2-Mini Q8, 22.9 GB on a 12 GB card). */
+    if (ngl < 0 && from_default) ngl = dngl;
+    /* Not the saved ctx: it can belong to a different, older model entry (it held 2048
+       from a Qwen3-0.6B pick), and the deep workload needs room for ~16k tokens. */
+    if (ctx <= 0) ctx = CONTEXT_SIZE;
+
+    const Backend *bk = backend_active();
+    char berr[400];
+    if (backend_probe(bk, berr, sizeof berr) != 0) {
+        fprintf(stderr, "tune: backend '%s' cannot run here: %s\n", bk->name, berr);
+        const char *hint = backend_probe_hint(bk, berr);
+        if (*hint) fprintf(stderr, "  Fix:  %s\n", hint);
+        return 1;
+    }
+
+    int n; const BasiToolDef *defs = basi_tool_defs(&n); basi_set_tools(defs, n);
+    char *tj = basi_tools_to_json();
+    static char sys[16384];
+    build_system_prompt(sys, sizeof sys, true, model);
+
+    /* BASI's agent sampling (and the model's profile, if one applies), with a fixed
+       seed so every repetition generates the same tokens. */
+    SrvSampling samp = { .temperature = 0.4, .repeat_penalty = 1.1, .repeat_last_n = 256,
+                         .min_p = 0.05, .top_k = 0, .top_p = 1.0, .seed = 1 };
+    SamplingProfile prof;
+    if (sampling_profile_for(model, &prof) > 0) {
+        if (prof.temperature >= 0)    samp.temperature    = prof.temperature;
+        if (prof.top_p >= 0)          samp.top_p          = prof.top_p;
+        if (prof.top_k >= 0)          samp.top_k          = prof.top_k;
+        if (prof.min_p >= 0)          samp.min_p          = prof.min_p;
+        if (prof.repeat_penalty >= 0) samp.repeat_penalty = prof.repeat_penalty;
+        if (prof.presence_penalty >= 0) samp.presence_penalty = prof.presence_penalty;
+    }
+    o.samp = &samp;
+
+    SrvLaunch L = {
+        .server_bin = bk->server_bin, .model_path = model, .ngl = ngl, .ctx = ctx,
+        .host = "127.0.0.1", .jinja = 1, .reasoning_format = "auto",
+        .backend_name = bk->name, .extra_flags = bk->extra_flags,
+    };
+    int rc = tune_run(&L, sys, tj, &o);
+    free(tj);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     /* --local has to be seen before the subcommands below, which configure the
        remote endpoint on their own (they dispatch ahead of parse_args). */
@@ -4974,6 +5114,8 @@ int main(int argc, char **argv) {
      * Connecting, listing and calling are pure protocol, so a server can be
      * debugged — is it reachable, which era does it speak, what does this tool
      * actually return — without spending a single token on the question. */
+    if (argc >= 2 && strcmp(argv[1], "tune") == 0)
+        return tune_cmd(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "mcp") == 0) {
         const char *sub = argc >= 3 ? argv[2] : "list";
         const char *cfg = NULL;
@@ -5427,6 +5569,20 @@ int main(int argc, char **argv) {
         else if (picker_spec == 1)      spec_type = "draft-mtp";
         else if (picker_spec < 0 && model_is_mtp) spec_type = "draft-mtp";
         int fa_on = (picker_fa >= 0) ? picker_fa : (spec_type != NULL);
+        int fa_off = 0;
+        /* A `basi-cli tune` record for this model + binary replaces the guess above —
+           but never an explicit choice (BASI_SPEC, or the picker's spec/fa toggles). */
+        if (!(spec_env && *spec_env) && picker_spec < 0 && picker_fa < 0) {
+            int t_spec = 0, t_fa = 0; char why[300];
+            if (tune_lookup(model_path, sbin, &t_spec, &t_fa, why, sizeof why)) {
+                spec_type = t_spec ? "draft-mtp" : NULL;
+                fa_on = t_fa; fa_off = !t_fa;
+                fprintf(stderr, "\033[90m[tune] %s\033[0m\n", why);
+            } else if (model_is_mtp || tune_model_has_mtp(model_path)) {
+                fprintf(stderr, "\033[90m[tune] MTP/flash-attn not measured for this model on this "
+                                "computer; `basi-cli tune` finds the fastest (MTP can be slower)\033[0m\n");
+            }
+        }
         /* Not chosen in the picker (-m, $BASI_MODEL, the saved default): apply the
            picker's own rule, so an MoE keeps its experts in RAM however it was
            launched. Without it, -m on a 35B-A3B put all 13 GB on a 12 GB card. */
@@ -5447,7 +5603,7 @@ int main(int argc, char **argv) {
             .server_bin = sbin, .model_path = model_path, .ngl = n_gpu_layers,
             .ctx = srv_ctx, .host = "127.0.0.1", .port = 8181,
             .spec_type = spec_type, .spec_nmax = spec_nmax,
-            .flash_attn = fa_on, .cpu_moe = cpu_moe_on, .jinja = 1, .reasoning_format = "auto",
+            .flash_attn = fa_on, .fa_off = fa_off, .cpu_moe = cpu_moe_on, .jinja = 1, .reasoning_format = "auto",
             .n_parallel = srv_slots,
             .backend_name = bk->name, .extra_flags = bk->extra_flags,
             .ple_path = cli.ple,
@@ -5455,6 +5611,19 @@ int main(int argc, char **argv) {
         if (srvgen_script_matches(script, model_path) &&
             srvgen_script_backend_matches(script, bk->name)) {
             fprintf(stderr, "\033[90m[server mode] using launch script %s (edit it to change flags)\033[0m\n", script);
+            /* The script wins over a tune record (it may hold hand edits), so say when
+               they disagree instead of letting the measured choice silently not apply. */
+            {
+                int t_spec = 0, t_fa = 0;
+                if (tune_lookup(model_path, sbin, &t_spec, &t_fa, NULL, 0)) {
+                    int s_spec = script_has_flag(script, "--spec-type");
+                    int s_fa   = script_has_flag(script, "-fa on") ? 1 : script_has_flag(script, "-fa off") ? 0 : -1;
+                    if (s_spec != t_spec || (s_fa >= 0 && s_fa != t_fa) || (s_fa < 0 && !t_fa))
+                        fprintf(stderr, "\033[33m[tune] %s does not use the measured config (MTP %s, "
+                                        "flash-attn %s); delete it to regenerate.\033[0m\n",
+                                script, t_spec ? "on" : "off", t_fa ? "on" : "off");
+                }
+            }
             /* An unmarked script (hand-written, or from before backend selection) is
                honored rather than overwritten — but say so when it runs a different
                binary than the one selected, instead of letting the menu look broken. */
@@ -5632,6 +5801,7 @@ int main(int argc, char **argv) {
     }
 
     double temp_v = temp_override >= 0 ? temp_override : 0.4;
+    double presence_pen = 0.0;   /* 0 = not sent */
 
     /* Per-model recommended sampling. BASI's defaults are one compromise applied
        to every model, and against Qwen3.8 every one of the five was wrong —
@@ -5659,6 +5829,9 @@ int main(int argc, char **argv) {
             if (prof.repeat_penalty >= 0 && !repeat_explicit) {
                 repeat_pen = (float) prof.repeat_penalty;
                 NOTE("repeat_penalty=%.2f", (double) repeat_pen); }
+            if (prof.presence_penalty >= 0) {
+                presence_pen = prof.presence_penalty;
+                NOTE("presence_penalty=%.2f", presence_pen); }
             #undef NOTE
             if (applied[0])
                 fprintf(stderr, "\033[90m[sampling] %s  (from %s)\033[0m\n",
@@ -5670,6 +5843,7 @@ int main(int argc, char **argv) {
     basi_srv_sampling.repeat_penalty = repeat_pen;
     basi_srv_sampling.repeat_last_n  = 256;
     basi_srv_sampling.min_p          = min_p_v;
+    basi_srv_sampling.presence_penalty = presence_pen;
     basi_srv_sampling.top_k          = top_k;
     basi_srv_sampling.top_p          = top_p;
     basi_srv_sampling.seed           = (cli_seed == BASI_DEFAULT_SEED) ? -1 : (long) cli_seed;
@@ -5868,6 +6042,7 @@ int main(int argc, char **argv) {
                               srvchat_remote_active() ? srvchat_remote_model() : tag,
                               oneshot_prompt ? "oneshot" : "repl");
         telemetry_set_session(session_path);
+        g_session_path = session_path;
     }
 
     /* REPL loop (or a single injected turn in -p one-shot mode) */

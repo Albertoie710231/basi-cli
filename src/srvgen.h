@@ -35,6 +35,11 @@ typedef struct {
      * of experts fire per token but an offloaded layer must carry all of them. */
     int         cpu_moe;          /* 1 = emit --cpu-moe */
     int         flash_attn;       /* -fa on */
+    /* 1 = emit an explicit `-fa off`. Leaving the flag out is NOT off: llama-server
+     * defaults to `-fa auto`, which turns FA ON wherever the backend supports it.
+     * On Raon-1-nano/Vulkan that default cost 2.5x decode at 4k context (measured
+     * by `basi-cli tune`), so a measured "off" has to be said out loud. */
+    int         fa_off;
     int         jinja;            /* --jinja (needed for the chat/tools endpoints) */
     /* Server slots. >1 emits `-np N --kv-unified`, which best-of-N REQUIRES: the
      * server caps the OpenAI `n` parameter at the slot count (with -np 1 it 400s
@@ -118,6 +123,7 @@ typedef struct {
     int    top_k;          /* <=0 → omit */
     double top_p;          /* <0 or >=1 → omit */
     long   seed;           /* <0 → omit (random each request) */
+    double presence_penalty; /* <=0 → omit (the knob model cards name for loops) */
 } SrvSampling;
 
 /* Stream one /completion. Calls emit(content_chunk, ud) per SSE chunk as tokens
