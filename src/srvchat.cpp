@@ -260,6 +260,7 @@ static std::string build_request(const char *messages_json, const char *tools_js
                 if (samp->repeat_last_n >= 0) req["repeat_last_n"] = samp->repeat_last_n;
             }
             if (samp->min_p >= 0) req["min_p"] = samp->min_p;
+            if (samp->presence_penalty > 0) req["presence_penalty"] = samp->presence_penalty;
         } else {
             /* A hosted endpoint is not a llama-server, but it is not OpenAI-only
              * either: top_k and min_p are widely accepted (Fireworks takes both),
@@ -299,6 +300,8 @@ static std::string build_request(const char *messages_json, const char *tools_js
             if (pp > 0.5) pp = 0.5;
             req["presence_penalty"] = pp;
         }
+        /* An explicit presence penalty (model profile, loop retry) beats the mapping. */
+        if (remote && samp->presence_penalty > 0) req["presence_penalty"] = samp->presence_penalty;
     }
     if (!remote) req["cache_prompt"] = true;   /* llama-server KV reuse; no remote analogue */
 
@@ -348,7 +351,53 @@ struct AccTool { std::string id, name, args; };
 struct AccChoice {
     std::string content, reasoning, finish;
     std::vector<AccTool> tools;
+    size_t checked_r = 0, checked_c = 0;   /* text length at the last loop check */
 };
+
+/* ── Degeneration check ──────────────────────────────────────────────────────
+ * A model can collapse into emitting one word or phrase forever. Watched on
+ * Raon-1-nano: 11,304 tokens / 130 s of the same word in one thinking turn,
+ * GPU at 100%, until the user killed it. The repeat penalty did not break it,
+ * and BASI's repeat detector only looks at repeated TOOL CALLS, never the text.
+ *
+ * Deterministic: the tail of the text is a loop when it is periodic with a short
+ * period p (one unit of up to 256 chars) for at least max(480, 6p) chars — the
+ * same 4-char word 120 times, or a 100-char sentence 6 times. Ordinary prose and
+ * code are not periodic over that length. Returns the length of the periodic
+ * tail (0 = no loop) and the period in *period. */
+static size_t loop_tail(const std::string &s, size_t *period) {
+    const size_t n = s.size();
+    for (size_t p = 1; p <= 256; p++) {
+        const size_t need = std::max<size_t>(480, 6 * p);
+        if (need + p > n) break;               /* need grows with p */
+        size_t run = 0, i = n;
+        while (i > p && s[i - 1] == s[i - 1 - p]) {
+            run++; i--;
+            if (run >= need && i <= p) break;
+        }
+        if (run >= need) { *period = p; return run + p; }
+    }
+    return 0;
+}
+
+/* Check `text` if it grew by 128+ chars since the last check. On a loop, cut the
+ * repeats (one copy stays, so the transcript shows what it was) and report it. */
+static bool check_loop(std::string &text, size_t &checked, const char *what) {
+    if (text.size() < checked + 128) return false;
+    checked = text.size();
+    size_t period = 0, len = loop_tail(text, &period);
+    if (!len) return false;
+    std::string unit = text.substr(text.size() - period);
+    std::string shown;
+    for (char c : unit) {
+        if (shown.size() >= 40) { shown += "..."; break; }
+        if (c == '\n') shown += "\\n"; else if (c == '\t') shown += ' '; else shown += c;
+    }
+    fprintf(stderr, "\n\033[33m[loop] the model repeated \"%s\" %zu times in its %s"
+                    " -- stopped the stream\033[0m\n", shown.c_str(), len / period, what);
+    text.resize(text.size() - len + period);
+    return true;
+}
 
 /* The response-level usage/timings block. One per response, shared by every
  * choice, so it is accumulated during the stream and handed to each finalize. */
@@ -390,7 +439,7 @@ static SrvChatResult *finalize_choice(const AccChoice &ac, const RespStats &st) 
     return res;
 }
 
-extern "C" int srvchat_complete_n(
+static int complete_n_once(
         int port, const char *messages_json, const char *tools_json,
         const SrvSampling *samp, int n_predict, int n_choices,
         void (*on_content)(int, const char *, void *),
@@ -449,7 +498,8 @@ extern "C" int srvchat_complete_n(
     bool saw_data = false;
 
     char *line = nullptr; size_t cap = 0; ssize_t len;
-    while ((len = getline(&line, &cap, p)) != -1) {
+    bool looped = false;
+    while (!looped && (len = getline(&line, &cap, p)) != -1) {
         char *j = strstr(line, "data:");
         if (!j) {
             if (nonsse.size() < 4096) nonsse.append(line, (size_t) len);
@@ -475,6 +525,9 @@ extern "C" int srvchat_complete_n(
                         if (!r.empty()) {
                             acc.reasoning += r;
                             if (on_reasoning) on_reasoning((int) ci, r.c_str(), ud);
+                            if (check_loop(acc.reasoning, acc.checked_r, "thinking")) {
+                                acc.finish = "loop"; looped = true;
+                            }
                         }
                     }
                     if (delta.contains("content") && delta["content"].is_string()) {
@@ -482,6 +535,9 @@ extern "C" int srvchat_complete_n(
                         if (!c.empty()) {
                             acc.content += c;
                             if (on_content) on_content((int) ci, c.c_str(), ud);
+                            if (check_loop(acc.content, acc.checked_c, "answer")) {
+                                acc.finish = "loop"; looped = true;
+                            }
                         }
                     }
                     if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
@@ -498,7 +554,8 @@ extern "C" int srvchat_complete_n(
                         }
                     }
                 }
-                if (ch.contains("finish_reason") && ch["finish_reason"].is_string())
+                if (acc.finish != "loop" &&
+                    ch.contains("finish_reason") && ch["finish_reason"].is_string())
                     acc.finish = ch["finish_reason"].get<std::string>();
             }
         }
@@ -523,7 +580,7 @@ extern "C" int srvchat_complete_n(
         }
     }
     free(line);
-    pclose(p);
+    pclose(p);   /* after a loop: curl gets SIGPIPE, the connection drops, the server stops */
     unlink(reqpath);
     if (!authpath.empty()) unlink(authpath.c_str());
 
@@ -574,6 +631,35 @@ extern "C" int srvchat_complete_n(
         out[filled++] = r;
     }
     return filled;
+}
+
+/* On a loop, retry the turn ONCE with a presence penalty — the knob model cards
+ * name for endless repetition (Raon-1 recommends 1.5 for this). A second loop
+ * comes back as finish_reason "loop" with the repeats cut, so the turn ends
+ * instead of hanging. BASI_NO_LOOP_RETRY=1 skips the retry. */
+extern "C" int srvchat_complete_n(
+        int port, const char *messages_json, const char *tools_json,
+        const SrvSampling *samp, int n_predict, int n_choices,
+        void (*on_content)(int, const char *, void *),
+        void (*on_reasoning)(int, const char *, void *),
+        void *ud, SrvChatResult **out, int max_out) {
+    int got = complete_n_once(port, messages_json, tools_json, samp, n_predict, n_choices,
+                              on_content, on_reasoning, ud, out, max_out);
+    bool looped = false;
+    for (int i = 0; i < got; i++)
+        if (out[i] && out[i]->finish_reason && !strcmp(out[i]->finish_reason, "loop")) looped = true;
+    const char *nr = getenv("BASI_NO_LOOP_RETRY");
+    if (!looped || (nr && *nr && atoi(nr))) return got;
+
+    SrvSampling s2;
+    if (samp) s2 = *samp;
+    else s2 = SrvSampling{ -1.0, 0.0, -1, -1.0, 0, -1.0, -1, 0.0 };
+    if (s2.presence_penalty < 1.5) s2.presence_penalty = 1.5;
+    fprintf(stderr, "\033[33m[loop] retrying this turn once with presence_penalty %.1f\033[0m\n",
+            s2.presence_penalty);
+    for (int i = 0; i < got; i++) srvchat_free(out[i]);
+    return complete_n_once(port, messages_json, tools_json, &s2, n_predict, n_choices,
+                           on_content, on_reasoning, ud, out, max_out);
 }
 
 /* Single-choice entry point — unchanged signature, so the five existing call
@@ -760,7 +846,8 @@ extern "C" void srvchat_selftest(const char *model_path, int ngl, int ctx) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
 
     SrvSampling samp = { .temperature = 0.0, .repeat_penalty = 1.1, .repeat_last_n = 256,
-                         .min_p = 0.05, .top_k = 0, .top_p = 1.0, .seed = -1 };
+                         .min_p = 0.05, .top_k = 0, .top_p = 1.0, .seed = -1,
+                         .presence_penalty = 0.0 };
 
     /* BASI_SRV_CHAT_N>1 exercises the best-of-N path: one prefill, N sampled
      * continuations, deltas routed by choice index. Uses temp 0.4 (the real agent

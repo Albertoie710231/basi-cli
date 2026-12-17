@@ -19,6 +19,10 @@
  *      while min_p, the penalties, and the thinking-vs-instruct split live in
  *      the card's Best Practices text, which is not machine-readable.
  *
+ *   3. the GGUF's own general.sampling.* keys (temp/top_k/top_p/min_p), which
+ *      most current quants carry (Qwen3.x, gemma-4) — the only source that
+ *      works for a bare .gguf with no repo files beside it.
+ *
  *   2. generation_config.json sitting beside the weights — the vendor's own
  *      inference defaults, shipped in the repo. Covers the three it carries,
  *      for free, whenever the file is actually there.
@@ -39,6 +43,10 @@ typedef struct {
     int    top_k;           /* <0 = unset */
     double min_p;           /* <0 = unset */
     double repeat_penalty;  /* <0 = unset */
+    /* <0 = unset. The repetition knob vendors actually name on their cards
+     * (Raon-1: 1.5 for chat, 0.0 for agentic; Qwen3.x non-thinking: 1.5) —
+     * BASI could not send it to a local server at all before. */
+    double presence_penalty;
     char   source[1216];   /* human-readable provenance, for the status line.
                              * Wide enough for a real config path plus the key:
                              * a truncated provenance line is worse than none,

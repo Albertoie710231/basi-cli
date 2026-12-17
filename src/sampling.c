@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "ggufkv.h"
 #include "util.h"      /* jx_get_string */
 
 #include <stdio.h>
@@ -27,7 +28,7 @@ const char *sampling_config_path(void) {
 }
 
 static void profile_clear(SamplingProfile *p) {
-    p->temperature = p->top_p = p->min_p = p->repeat_penalty = -1.0;
+    p->temperature = p->top_p = p->min_p = p->repeat_penalty = p->presence_penalty = -1.0;
     p->top_k = -1;
     p->source[0] = p->match[0] = '\0';
 }
@@ -54,6 +55,8 @@ static int apply_kv(SamplingProfile *p, char *tok) {
     else if (!strcasecmp(k, "min_p")  || !strcasecmp(k, "min-p"))     p->min_p  = atof(v);
     else if (!strcasecmp(k, "repeat_penalty") || !strcasecmp(k, "repetition_penalty"))
                                                                       p->repeat_penalty = atof(v);
+    else if (!strcasecmp(k, "presence_penalty") || !strcasecmp(k, "presence-penalty"))
+                                                                      p->presence_penalty = atof(v);
     else return 0;
     return 1;
 }
@@ -130,7 +133,26 @@ static int load_from_generation_config(const char *model_path, SamplingProfile *
     if (json_number(buf, "temperature", &v)) { out->temperature = v; found++; }
     if (json_number(buf, "top_p", &v))       { out->top_p       = v; found++; }
     if (json_number(buf, "top_k", &v))       { out->top_k = (int) v; found++; }
+    if (json_number(buf, "presence_penalty", &v))   { out->presence_penalty = v; found++; }
+    if (json_number(buf, "repetition_penalty", &v)) { out->repeat_penalty   = v; found++; }
     if (found) snprintf(out->source, sizeof out->source, "%s", path);
+    return found;
+}
+
+/* The GGUF's own recommended sampling (general.sampling.*), written by the
+ * converter from the vendor's generation_config. Most current quants carry it
+ * — Qwen3.6/3.8 declare temp 1.0 / top_k 20 / top_p 0.95 — and BASI used to
+ * ignore it and run them at its fixed temp 0.4. */
+static int load_from_gguf(const char *model_path, SamplingProfile *out) {
+    size_t l = strlen(model_path);
+    if (l < 5 || strcasecmp(model_path + l - 5, ".gguf") != 0) return 0;
+    int found = 0;
+    double v;
+    if (gguf_kv_number(model_path, "general.sampling.temp",  &v) == 1) { out->temperature = v; found++; }
+    if (gguf_kv_number(model_path, "general.sampling.top_k", &v) == 1) { out->top_k = (int) v; found++; }
+    if (gguf_kv_number(model_path, "general.sampling.top_p", &v) == 1) { out->top_p = v; found++; }
+    if (gguf_kv_number(model_path, "general.sampling.min_p", &v) == 1) { out->min_p = v; found++; }
+    if (found) snprintf(out->source, sizeof out->source, "the GGUF's general.sampling keys");
     return found;
 }
 
@@ -144,5 +166,7 @@ int sampling_profile_for(const char *model_path, SamplingProfile *out) {
      * what this model should run with. */
     int n = load_from_config(model_path, out);
     if (n) return n;
-    return load_from_generation_config(model_path, out);
+    n = load_from_generation_config(model_path, out);
+    if (n) return n;
+    return load_from_gguf(model_path, out);
 }
