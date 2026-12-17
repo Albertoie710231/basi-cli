@@ -51,19 +51,27 @@ const char *extract_tool_call(const char *text, size_t *out_len) {
 
 /* ── Thinking animation ────────────────────────────────────────────── */
 
+/* Set by srvchat while the answer-now key (Esc) is armed for this response. */
+int basi_answer_key_active = 0;
+
+static void box_rule(const char *left, const char *right, int inner) {
+    printf("\033[90m%s", left);
+    for (int i = 0; i < inner; i++) fputs("\xe2\x94\x80", stdout);
+    printf("%s\033[0m", right);
+}
+
 static void draw_thinking_box(size_t frame) {
     if (generate_quiet) return;
     const char *spinner = spinner_frames[frame % SPINNER_COUNT];
-    printf("\r\033[K\033[90m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x90\033[0m\r\n");
-    printf("\033[90m\xe2\x94\x82\033[0m \033[36m%s thinking...\033[0m   "
-           "\033[90m\xe2\x94\x82\033[0m\r\n", spinner);
-    printf("\033[90m\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
-           "\xe2\x94\x80\xe2\x94\x98\033[0m");
+    /* " ⠋ thinking...   " is 17 columns; the hint adds " Esc: answer now " (17) */
+    const bool hint = basi_answer_key_active != 0;
+    const int inner = hint ? 34 : 17;
+    printf("\r\033[K");
+    box_rule("\xe2\x94\x8c", "\xe2\x94\x90", inner);
+    printf("\r\n\033[90m\xe2\x94\x82\033[0m \033[36m%s thinking...\033[0m   ", spinner);
+    if (hint) printf("\033[90mEsc: answer now \033[0m");
+    printf("\033[90m\xe2\x94\x82\033[0m\r\n");
+    box_rule("\xe2\x94\x94", "\xe2\x94\x98", inner);
     printf("\033[2A");
     fflush(stdout);
 }
@@ -101,6 +109,20 @@ int basi_srv_suppress_grammar = 0;
    hypothesis step (which does NOT set it) keeps full reasoning. Not process-wide:
    it is a scoped toggle, restored by the caller — never a global setenv. */
 int basi_srv_no_think = 0;
+
+/* --think-budget N / BASI_THINK_BUDGET: cap each response's reasoning at N tokens
+   (local llama-server only). When the budget runs out the server closes the
+   thinking block itself and injects BASI_THINK_BUDGET_MSG (default below), so the
+   model has to act on what it has. -1 = no cap. Measured 2026-12-17: Qwen4-35B-A3B
+   on the polyglot rust/xorcism task spent single turns of 6k-15k reasoning tokens;
+   at 16k context that ended every round with no edit, in BASI and in Pi alike. The
+   default cue is the one the looped-Qwen4 re-analysis (blog.tiltastech.com) used
+   for its 28,672-token budget, where on its own it raised stock Qwen4 on
+   LiveCodeBench v6 from 57.8% to 65.0%. */
+int basi_srv_think_budget = -1;
+const char *basi_think_budget_msg_default =
+    "Considering the limited time by the user, I have to give the solution based on "
+    "the thinking directly now.";
 
 
 /* ── Chat-completions path (item 6b): server templates from messages, owns the

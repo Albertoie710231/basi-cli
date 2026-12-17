@@ -2302,6 +2302,8 @@ static Cli parse_args(int argc, char **argv) {
             i++;                           /* ditto: an extra writable path */
         } else if (strcmp(argv[i], "--local") == 0) {
             api_ignore_saved = true;    /* ignore a saved API default this run */
+        } else if (strcmp(argv[i], "--think-budget") == 0 && i + 1 < argc) {
+            basi_srv_think_budget = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ple") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             c.ple = strcmp(v, "none") == 0 ? "" : v;   /* "" = never attach one */
@@ -2350,6 +2352,9 @@ static Cli parse_args(int argc, char **argv) {
                    "  --ple <file>    Per-layer-embedding table for llama-server (Qwen4's n-gram\n"
                    "                  table). Found automatically beside a split model that lacks\n"
                    "                  its last part; `--ple none` turns that off. Stays on the SSD.\n"
+                   "  --think-budget N  Cap each response's reasoning at N tokens (local server).\n"
+                   "                  When it runs out, the model is told to answer from what it has.\n"
+                   "                  Also BASI_THINK_BUDGET; BASI_THINK_BUDGET_MSG sets the cue.\n"
                    "  --allow <dir>   Let the agent write to <dir> too this run (also: .basi/sandbox,\n"
                    "                  one '<path> [rw|ro]' per line)\n"
                    "  --no-sandbox    Let the agent write anywhere you can (BASI_SANDBOX=0 does the same)\n"

@@ -94,6 +94,11 @@ extern int basi_srv_suppress_grammar;
    leaves it 0 and keeps reasoning. Caller-scoped, always restored (never setenv). */
 extern int basi_srv_no_think;
 
+/* --think-budget N (BASI_THINK_BUDGET): reasoning-token cap per response on a local
+   llama-server, -1 = none. See model.c. */
+extern int basi_srv_think_budget;
+extern const char *basi_think_budget_msg_default;
+
 /* Server-chat generation (item 6b): serialize `messages` (+ registered tools) and
    drive /v1/chat/completions. Returns the answer text (res.text) + the server's
    prompt token count (res.prompt_tokens) and fills tc_out/n_tc_out with the

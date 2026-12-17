@@ -10,6 +10,14 @@
 #include <vector>
 #include <ctime>
 #include <unistd.h>
+#include <atomic>
+#include <csignal>
+#include <mutex>
+#include <thread>
+#include <poll.h>
+#include <termios.h>
+#include <sys/wait.h>
+#include <signal.h>
 
 #include "nlohmann/json.hpp"
 
@@ -20,6 +28,14 @@ using json = nlohmann::json;
 /* Defined in model.c. When nonzero, a caller (study_ground) has scoped a no-think
    region: add enable_thinking=false to every request until it clears the flag. */
 extern "C" int basi_srv_no_think;
+extern "C" int basi_srv_think_budget;
+extern "C" const char *basi_think_budget_msg_default;
+/* The thinking budget the last request carried (build_request sets both), so the
+ * stream can report when the server enforced it: llama-server injects the cue into
+ * the reasoning text and logs nothing, so the cue is the only evidence it fired. */
+static int         g_budget_n = -1;
+static std::string g_budget_msg;
+
 
 static double srvchat_now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -206,6 +222,106 @@ extern "C" void srvchat_free_models(SrvRemoteModel *models, int n) {
     free(models);
 }
 
+/* Answer-now key (Esc while the model thinks). llama-server can end a live
+ * reasoning block on request: arm the completion with reasoning_control, then POST
+ * {"id","action":"reasoning_end"} to /v1/chat/completions/control while it
+ * streams. The server forces the end of thinking through the same sampler as the
+ * thinking budget, so the wrap-up cue is injected too and the model moves on to
+ * its answer. Interactive local sessions only: a hosted API has no such endpoint,
+ * and with stdin not a terminal (pipes, -p under a harness) there is no key. */
+extern "C" volatile sig_atomic_t generate_quiet;
+extern "C" volatile sig_atomic_t generation_interrupted;
+extern "C" int basi_answer_key_active;   /* model.c: the thinking box shows the hint */
+static bool answer_key_wanted(void) {
+    if (g_rem_on || generate_quiet || !isatty(STDIN_FILENO)) return false;
+    const char *e = getenv("BASI_NO_ANSWER_KEY");
+    return !(e && *e && atoi(e));
+}
+
+struct AnswerKey {
+    std::atomic<bool> stop{false}, thinking{false}, sent{false}, aborted{false};
+    std::atomic<pid_t> curl_pid{0};
+    std::mutex        mu;
+    std::string       id;
+    int               port = 0;
+    bool              tty = false;
+    struct termios    saved{};
+    std::thread       th;
+
+    void set_id(const std::string &s) { std::lock_guard<std::mutex> g(mu); if (id.empty()) id = s; }
+
+    void send_end() {
+        std::string cid;
+        { std::lock_guard<std::mutex> g(mu); cid = id; }
+        if (cid.empty()) return;
+        sent = true;
+        json body = {{"id", cid}, {"action", "reasoning_end"}};
+        char url[96];
+        snprintf(url, sizeof url, "http://127.0.0.1:%d/v1/chat/completions/control", port);
+        std::string cmd = std::string("curl -s -m 5 -X POST ") + shq(url) +
+                          " -H 'Content-Type: application/json' -d " + shq(body.dump());
+        std::string resp;
+        if (FILE *p = popen(cmd.c_str(), "r")) {
+            char b[512]; size_t n;
+            while ((n = fread(b, 1, sizeof b, p)) > 0) resp.append(b, n);
+            pclose(p);
+        }
+        bool ok = false; std::string why;
+        try { json r = json::parse(resp); ok = r.value("success", false); why = r.value("message", ""); }
+        catch (...) { why = resp.empty() ? "no reply from the server" : resp.substr(0, 120); }
+        if (ok) fprintf(stderr, "\n\033[33m[answer-now] thinking stopped -- the model answers now"
+                                " (Esc again: stop)\033[0m\n");
+        else    fprintf(stderr, "\n\033[33m[answer-now] could not stop the thinking: %s\033[0m\n", why.c_str());
+    }
+
+    /* Drop the connection: llama-server stops generating for a closed client, and
+     * the agent loop sees generation_interrupted and ends the turn. */
+    void abort_stream() {
+        aborted = true;
+        generation_interrupted = 1;
+        pid_t c = curl_pid;
+        if (c > 0) kill(c, SIGTERM);
+        fprintf(stderr, "\n\033[33m[stopped] response stopped\033[0m\n");
+    }
+
+    void run() {
+        while (!stop) {
+            struct pollfd pf = {STDIN_FILENO, POLLIN, 0};
+            if (poll(&pf, 1, 100) <= 0) continue;
+            unsigned char buf[64];
+            ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+            if (n <= 0) continue;
+            /* a bare Esc only: arrow and function keys arrive as Esc + more bytes */
+            if (n == 1 && buf[0] == 0x1b) {
+                struct pollfd more = {STDIN_FILENO, POLLIN, 0};
+                if (poll(&more, 1, 30) > 0) { (void) read(STDIN_FILENO, buf, sizeof buf); continue; }
+                if (thinking && !sent) send_end();   /* 1st tap: close the thinking */
+                else if (!aborted) abort_stream();   /* 2nd tap, or while answering: stop */
+            }
+        }
+    }
+
+    void start(int p) {
+        port = p;
+        if (tcgetattr(STDIN_FILENO, &saved) == 0) {
+            struct termios t = saved;
+            t.c_lflag &= ~(ICANON | ECHO);   /* ISIG stays: Ctrl+C still interrupts */
+            t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
+            tty = tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0;
+        }
+        basi_answer_key_active = 1;
+        th = std::thread([this] { run(); });
+    }
+
+    void finish() {
+        stop = true;
+        if (th.joinable()) th.join();
+        if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+        basi_answer_key_active = 0;
+    }
+};
+static bool g_answer_key_req = false;   /* build_request armed reasoning_control */
+
 /* Assemble the request body: caller messages/tools + streaming + sampling.
  * n_choices>1 asks the server for N independent continuations of ONE prefill —
  * measured at 6720 prompt tokens: n=4 returns 4 answers in 11.5s with
@@ -242,6 +358,33 @@ static std::string build_request(const char *messages_json, const char *tools_js
          * OpenAI-standard equivalent and is what a hosted reasoning model honours.
          * BASI_API_EXTRA_JSON is merged after this and can still override it. */
         req["reasoning_effort"] = "none";
+    }
+    /* Thinking budget (--think-budget / BASI_THINK_BUDGET): llama-server ends the
+     * reasoning block after N tokens and injects the wrap-up cue, so one turn cannot
+     * deliberate until the context is full. Applies only to a template with thinking
+     * tags; the server ignores it otherwise. Local only: hosted APIs reject it. */
+    if (!no_think && !remote) {
+        int budget = basi_srv_think_budget;
+        const char *tb = getenv("BASI_THINK_BUDGET");
+        if (tb && *tb) budget = atoi(tb);
+        g_budget_n = budget;
+        g_budget_msg.clear();
+        if (budget >= 0) {
+            const char *msg = getenv("BASI_THINK_BUDGET_MSG");
+            g_budget_msg = (msg && *msg) ? msg : basi_think_budget_msg_default;
+            req["thinking_budget_tokens"] = budget;
+            req["reasoning_budget_message"] = g_budget_msg;
+        }
+    } else {
+        g_budget_n = -1;
+        g_budget_msg.clear();
+    }
+    g_answer_key_req = false;
+    if (!no_think && answer_key_wanted()) {
+        req["reasoning_control"] = true;
+        if (!req.contains("reasoning_budget_message"))
+            req["reasoning_budget_message"] = basi_think_budget_msg_default;
+        g_answer_key_req = true;
     }
     if (n_predict > 0) req["max_tokens"] = n_predict;
     if (samp) {
@@ -352,7 +495,9 @@ struct AccChoice {
     std::string content, reasoning, finish;
     std::vector<AccTool> tools;
     size_t checked_r = 0, checked_c = 0;   /* text length at the last loop check */
+    bool   budget_hit = false;             /* the thinking-budget cue showed up */
 };
+
 
 /* ── Degeneration check ──────────────────────────────────────────────────────
  * A model can collapse into emitting one word or phrase forever. Watched on
@@ -482,8 +627,27 @@ static int complete_n_once(
     cmd += "-X POST " + shq(url) +
            " -H 'Content-Type: application/json' --data-binary @" + shq(reqpath);
 
-    FILE *p = popen(cmd.c_str(), "r");
-    if (!p) { unlink(reqpath); if (!authpath.empty()) unlink(authpath.c_str()); return -1; }
+    /* popen() hides the child's pid, and the answer-now key's second Esc needs it to
+     * drop the connection; so fork the same `sh -c` by hand. */
+    int pfd[2];
+    if (pipe(pfd) != 0) { unlink(reqpath); if (!authpath.empty()) unlink(authpath.c_str()); return -1; }
+    pid_t cpid = fork();
+    if (cpid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        unlink(reqpath); if (!authpath.empty()) unlink(authpath.c_str()); return -1;
+    }
+    if (cpid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]); close(pfd[1]);
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char *) nullptr);
+        _exit(127);
+    }
+    close(pfd[1]);
+    FILE *p = fdopen(pfd[0], "r");
+    if (!p) {
+        close(pfd[0]); kill(cpid, SIGTERM); waitpid(cpid, nullptr, 0);
+        unlink(reqpath); if (!authpath.empty()) unlink(authpath.c_str()); return -1;
+    }
 
     /* Grown on demand: the server assigns each choice a stable `index` in every
      * chunk, so deltas route by that rather than by arrival order. */
@@ -499,6 +663,9 @@ static int complete_n_once(
 
     char *line = nullptr; size_t cap = 0; ssize_t len;
     bool looped = false;
+    AnswerKey akey;
+    const bool akey_on = g_answer_key_req;
+    if (akey_on) { akey.curl_pid = cpid; akey.start(port); }
     while (!looped && (len = getline(&line, &cap, p)) != -1) {
         char *j = strstr(line, "data:");
         if (!j) {
@@ -511,6 +678,7 @@ static int complete_n_once(
 
         json d;
         try { d = json::parse(j); } catch (...) { continue; }
+        if (akey_on && d.contains("id") && d["id"].is_string()) akey.set_id(d["id"].get<std::string>());
 
         if (d.contains("choices") && d["choices"].is_array()) {
             for (const json &ch : d["choices"]) {
@@ -524,7 +692,18 @@ static int complete_n_once(
                         std::string r = delta["reasoning_content"].get<std::string>();
                         if (!r.empty()) {
                             acc.reasoning += r;
+                            if (akey_on) akey.thinking = true;
                             if (on_reasoning) on_reasoning((int) ci, r.c_str(), ud);
+                            if (!acc.budget_hit && !g_budget_msg.empty()) {
+                                /* search only the tail the cue could straddle */
+                                size_t span = g_budget_msg.size() + r.size();
+                                size_t from = acc.reasoning.size() > span ? acc.reasoning.size() - span : 0;
+                                if (acc.reasoning.find(g_budget_msg, from) != std::string::npos) {
+                                    acc.budget_hit = true;
+                                    fprintf(stderr, "\n\033[33m[think-budget] reasoning hit %d tokens"
+                                                    " -- the model was told to answer now\033[0m\n", g_budget_n);
+                                }
+                            }
                             if (check_loop(acc.reasoning, acc.checked_r, "thinking")) {
                                 acc.finish = "loop"; looped = true;
                             }
@@ -534,6 +713,7 @@ static int complete_n_once(
                         std::string c = delta["content"].get<std::string>();
                         if (!c.empty()) {
                             acc.content += c;
+                            if (akey_on) akey.thinking = false;   /* the answer has begun */
                             if (on_content) on_content((int) ci, c.c_str(), ud);
                             if (check_loop(acc.content, acc.checked_c, "answer")) {
                                 acc.finish = "loop"; looped = true;
@@ -580,7 +760,9 @@ static int complete_n_once(
         }
     }
     free(line);
-    pclose(p);   /* after a loop: curl gets SIGPIPE, the connection drops, the server stops */
+    if (akey_on) akey.finish();
+    fclose(p);   /* after a loop: curl gets SIGPIPE, the connection drops, the server stops */
+    waitpid(cpid, nullptr, 0);
     unlink(reqpath);
     if (!authpath.empty()) unlink(authpath.c_str());
 
