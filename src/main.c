@@ -1867,6 +1867,22 @@ static char *execute_tool_native(const char *name, const char *args_json) {
         if (!file) return strdup("Error: read requires a file path");
         long start = jx_get_int(args_json, "start");   /* 0 if absent */
         long count = jx_get_int(args_json, "count");   /* 0 if absent */
+        /* A directory: list it. read used to return "(no output)" here, and in the
+           plan phase (bash blocked) nothing else could list a folder, so the model
+           never saw a real file name and guessed (Player.gd, Rig.gd, ...) for a
+           whole session against a C# project. */
+        struct stat dst;
+        if (stat(file, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            StringBuf ls;
+            sb_init(&ls);
+            sb_append_str(&ls, "ls -lAhp --group-directories-first");
+            sh_append_arg(&ls, file);
+            sb_append_str(&ls, " | head -n 400");
+            char *r = run_command(sb_to_str(&ls), 256 * 1024);
+            sb_free(&ls);
+            free(file);
+            return r;
+        }
         char *r = read_file_window(file, start, count);
         free(file);
         return r;
@@ -1939,13 +1955,23 @@ static char *execute_tool_native(const char *name, const char *args_json) {
            twice in two runs of the same investigation, each time costing a round
            to notice and re-issue through bash. Extended regex is what the model
            already believes it is writing. */
-        sb_append_str(&sh, "grep -nE");
+        /* A directory: search it recursively. Plain grep on a folder fails with
+           "Is a directory", and the model read that as "no such code here". Binary
+           files and engine caches are skipped, and a time limit plus a line cap keep
+           a huge tree (the 300 GB game folder) from stalling the turn. */
+        struct stat gst;
+        bool gdir = (stat(file, &gst) == 0 && S_ISDIR(gst.st_mode));
+        if (gdir) sb_append_str(&sh, "timeout 30 grep -rnIE --exclude-dir=.git --exclude-dir=.godot "
+                                     "--exclude-dir=.import --exclude-dir=node_modules --exclude-dir=bin "
+                                     "--exclude-dir=obj");
+        else      sb_append_str(&sh, "grep -nE");
         long ctx = jx_get_int(args_json, "context");
         if (ctx > 0) { char b[32]; snprintf(b, sizeof(b), " -C %ld", ctx); sb_append_str(&sh, b); }
         char *pattern = jx_get_string(args_json, "pattern");
         if (!pattern) { free(file); sb_free(&sh); return strdup("Error: grep requires a pattern"); }
         sh_append_arg(&sh, pattern);
         sh_append_arg(&sh, file);
+        if (gdir) sb_append_str(&sh, " | head -n 300");
         free(pattern);
     } else if (strcmp(name, "wc") == 0) {
         sb_append_str(&sh, "wc");

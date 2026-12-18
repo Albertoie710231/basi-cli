@@ -19,16 +19,19 @@
 
 static const BasiToolDef TOOLS[] = {
     { "read", "Read a file. A small file is returned whole; a large file returns a window of "
-              "`count` lines from line `start`, with a footer telling you how to read the next window.",
-      OBJ(STR("file", "Path to the file") ","
+              "`count` lines from line `start`, with a footer telling you how to read the next window. "
+              "Given a DIRECTORY, lists its contents (names, sizes; subdirectories end in /) — use "
+              "this to see what files exist instead of guessing names.",
+      OBJ(STR("file", "Path to a file, or a directory to list") ","
           INT("start", "1-based line to start at (optional; default 1)") ","
           INT("count", "number of lines to read (optional; defaults to the largest window, which is also the maximum)"), "[\"file\"]") },
     { "head", "Read the first N lines of a file.",
       OBJ(STR("file", "Path to the file") "," INT("lines", "Number of lines (default 10)"), "[\"file\"]") },
     { "tail", "Read the last N lines of a file.",
       OBJ(STR("file", "Path to the file") "," INT("lines", "Number of lines (default 10)"), "[\"file\"]") },
-    { "grep", "Search a file for a pattern; returns matching lines with line numbers. EXTENDED regex (grep -E), so alternation is a|b and groups are (a|b) — no backslashes needed.",
-      OBJ(STR("pattern", "Text or extended regex (grep -E) to search for, e.g. shellVolume|innerRadius") "," STR("file", "Path to the file") ","
+    { "grep", "Search a file for a pattern; returns matching lines with line numbers. EXTENDED regex (grep -E), so alternation is a|b and groups are (a|b) — no backslashes needed. "
+              "Given a DIRECTORY, searches every text file under it recursively (file:line:match), skipping binaries and .git/.godot.",
+      OBJ(STR("pattern", "Text or extended regex (grep -E) to search for, e.g. shellVolume|innerRadius") "," STR("file", "Path to a file, or a directory to search recursively") ","
           INT("context", "Lines of surrounding context to include (optional)"), "[\"pattern\",\"file\"]") },
     { "wc", "Count lines, words and characters in a file.",
       OBJ(STR("file", "Path to the file"), "[\"file\"]") },
