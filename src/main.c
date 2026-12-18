@@ -4276,11 +4276,18 @@ static const char *journal_path(void) {
 
 /* Append one FULL tool result (called BEFORE truncation, so the journal keeps
  * what the context does not). `tag` is the tool identity, for a grep-able header. */
-static void journal_append(const char *tag, const char *full_result) {
+static void journal_append(const char *tag, const char *call_env, const char *full_result) {
     if (!full_result) return;
     FILE *f = fopen(journal_path(), "a");
     if (!f) return;
     fprintf(f, "\n## [%d] %s\n\n", ++g_journal_seq, (tag && *tag) ? tag : "tool");
+    /* The call too: pruning can stub an old CALL (a 10 KB inline script is as
+       costly to re-send as its output), so its arguments must be recoverable. */
+    if (call_env && *call_env) {
+        fputs("### call\n\n", f);
+        fwrite(call_env, 1, strlen(call_env), f);
+        fputs("\n\n### result\n\n", f);
+    }
     fwrite(full_result, 1, strlen(full_result), f);
     fputc('\n', f);
     fclose(f);
@@ -4349,6 +4356,7 @@ static bool envelope_tool_name(const char *c, char *out, size_t outlen) {
  * "something" was elided it cannot target the grep the message recommends, so it
  * re-reads the file from scratch, refills the context, and forces the next
  * elision. Naming the entry breaks that cycle and keeps the stubs distinct. */
+static void elide_one(BasiMsg *msg, int my_seq);
 static int elide_old_tool_results(BasiMsg *messages, size_t mc, int keep) {
     /* Journal entries are numbered in the order results were produced, so the
      * k-th tool_result message is journal entry k. Count forwards, elide
@@ -4365,6 +4373,15 @@ static int elide_old_tool_results(BasiMsg *messages, size_t mc, int keep) {
         if (c && strncmp(c, ELIDE_STUB_PREFIX, strlen(ELIDE_STUB_PREFIX)) == 0) continue;
         if (++seen <= keep) continue;
 
+        elide_one(&messages[i], my_seq);
+        elided++;
+    }
+    return elided;
+}
+
+/* Turn one tool_result into a stub that names its journal entry. */
+static void elide_one(BasiMsg *msg, int my_seq) {
+        const char *c = msg->content;
         char name[48], stub[400];
         size_t bytes = c ? strlen(c) : 0;
         if (envelope_tool_name(c, name, sizeof(name)))
@@ -4378,11 +4395,88 @@ static int elide_old_tool_results(BasiMsg *messages, size_t mc, int keep) {
                 "call. To recall it: bash grep -A40 '## \\[%d\\]' %s]",
                 ELIDE_STUB_PREFIX, my_seq, bytes, my_seq, journal_path());
 
-        free((void *)messages[i].content);
-        messages[i].content = strdup(stub);
-        elided++;
+        free((void *)msg->content);
+        msg->content = strdup(stub);
+}
+
+/* OpenCode-style pruning: keep only the newest PRUNE_PROTECT tokens of TOOL
+ * TRAFFIC in full, whatever the window, and stub the older ones (their full text
+ * stays in the journal). Tool traffic is both halves: the results AND the calls,
+ * because an agent that writes its experiments as inline scripts puts as many
+ * bytes in its own calls as in their output (measured 2026-12-18: ~1 MB of
+ * `python - <<EOF` per DeepSeek session, re-sent on every call, never trimmed).
+ * The conversation itself (user turns, replies, reasoning) is never touched, so
+ * a 1M-window model keeps its whole history. Acts only when it frees at least
+ * PRUNE_MINIMUM tokens, so the prompt cache is broken rarely; the newest
+ * ELIDE_KEEP_RECENT call/result pairs always stay. BASI_PRUNE_PROTECT=0 turns it
+ * off. Tokens are estimated as bytes/4, like the rest of the accounting. */
+#define PRUNE_PROTECT_DEFAULT 40000
+#define PRUNE_MINIMUM         20000
+#define PRUNE_SMALL_BYTES     1024     /* not worth a stub: about its own size */
+#define ELIDED_CALL_MARK      "[earlier call elided"
+
+static bool is_tool_role(const char *role) {
+    return role && (strcmp(role, "tool_result") == 0 || strcmp(role, "tool_call") == 0);
+}
+static bool already_stubbed(const char *c) {
+    return c && (strncmp(c, ELIDE_STUB_PREFIX, strlen(ELIDE_STUB_PREFIX)) == 0 ||
+                 strstr(c, ELIDED_CALL_MARK) != NULL);
+}
+
+/* Replace a tool_call's arguments with a pointer to its journal entry. Stays a
+ * valid call envelope, so the API still sees a call paired with its result. */
+static void elide_call(BasiMsg *msg, int my_seq) {
+    char name[48], stub[512];
+    size_t bytes = msg->content ? strlen(msg->content) : 0;
+    if (!envelope_tool_name(msg->content, name, sizeof(name))) snprintf(name, sizeof(name), "tool");
+    snprintf(stub, sizeof(stub),
+        "{\"name\":\"%s\",\"arguments\":{\"note\":\"%s: entry #%d, %zu bytes. You already ran it. "
+        "To recall it: bash grep -A60 '## \\\\[%d\\\\] %s' %s\"}}",
+        name, ELIDED_CALL_MARK, my_seq, bytes, my_seq, name, journal_path());
+    free((void *)msg->content);
+    msg->content = strdup(stub);
+}
+
+/* Walk tool messages newest-first. A result carries journal number `seq`; its
+ * call sits just before it and shares the number. */
+static int prune_old_tool_outputs(BasiMsg *messages, size_t mc) {
+    int protect = PRUNE_PROTECT_DEFAULT;
+    const char *e = getenv("BASI_PRUNE_PROTECT");
+    if (e && *e) protect = atoi(e);
+    if (protect <= 0) return 0;
+
+    int total = 0;
+    for (size_t i = 0; i < mc; i++)
+        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0) total++;
+
+    for (int pass = 0; pass < 2; pass++) {
+        long kept = 0, reclaim = 0;
+        int seq = total + 1, elided = 0;
+        for (size_t i = mc; i-- > 0; ) {
+            const char *role = messages[i].role, *c = messages[i].content;
+            if (!is_tool_role(role)) continue;
+            bool is_result = strcmp(role, "tool_result") == 0;
+            if (is_result) seq--;
+            int my_seq = seq;                       /* a call shares its result's number */
+            if (!c || already_stubbed(c)) continue;
+            long t = (long) strlen(c) / 4;
+            if (my_seq > total - ELIDE_KEEP_RECENT) { kept += t; continue; }
+            if (kept + t <= protect) { kept += t; continue; }
+            kept = protect;
+            if (strlen(c) < PRUNE_SMALL_BYTES) continue;
+            if (pass == 0) { reclaim += t; continue; }
+            if (is_result) elide_one(&messages[i], my_seq);
+            else           elide_call(&messages[i], my_seq);
+            elided++;
+        }
+        if (pass == 0) {
+            long minimum = PRUNE_MINIMUM < protect / 2 ? PRUNE_MINIMUM : protect / 2;
+            if (reclaim < minimum) return 0;
+        } else {
+            return elided;
+        }
     }
-    return elided;
+    return 0;
 }
 
 static void run_agentic_turn(char *user_input,
@@ -4570,6 +4664,12 @@ static void run_agentic_turn(char *user_input,
                agentic turn has none — so once the window is tight, elide OLD
                tool RESULTS (which are what actually fill it) down to journal
                stubs. Keeps context bounded where reclaim structurally cannot. */
+            {
+                int p = prune_old_tool_outputs(*messages_p, *msg_count_p);
+                if (p > 0)
+                    printf("\033[33m[Context: pruned %d old tool call(s)/output(s) past the newest tool-traffic window -> %s; grep to recall]\033[0m\n",
+                           p, journal_path());
+            }
             if (context_used_tokens() > (basi_srv_ctx_total * 3) / 4) {
                 int e = elide_old_tool_results(*messages_p, *msg_count_p, ELIDE_KEEP_RECENT);
                 if (e > 0) {
@@ -4698,7 +4798,7 @@ static void run_agentic_turn(char *user_input,
                 /* Journal the FULL result before truncation, so the on-disk log
                    is lossless even when the in-context copy is trimmed or later
                    elided. The model can grep it to recall anything. */
-                journal_append(call_name, tool_result);
+                journal_append(call_name, call_env, tool_result);
 
                 /* Remember which tools this turn has actually used (named-tool gate). */
                 if (call_name && n_called < 24) {
