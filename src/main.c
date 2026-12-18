@@ -1000,13 +1000,58 @@ static void reregister_tools(void) {
     scoped = fresh;
 }
 
+/* A bash command that only PRINTS (part of) files: every stage of its pipeline is
+ * one of sed/awk/head/tail/cat/nl/grep/cut, with no ;, &&, ||, redirection or
+ * command substitution. Its output is source text the model wants to read, so it
+ * is paged like the read tool (head + "continues at line N"), never cut in the
+ * middle: measured 2026-12-18, DeepSeek kept dumping source with sed -n/awk NR
+ * even when told to use read, and 6 of 7 middle cuts went unrecovered. */
+static bool is_file_view_command(const char *cmd) {
+    if (!cmd || !*cmd) return false;
+    static const char *ok[] = { "sed", "awk", "head", "tail", "cat", "nl", "grep", "cut", NULL };
+    bool at_word = true;                 /* next word starts a pipeline stage */
+    char q = 0;                          /* inside '...' or "..." */
+    for (const char *p = cmd; *p; p++) {
+        char c = *p;
+        if (q) {                         /* quoted text is data: awk 'NR>=35' is fine */
+            if (c == '\\' && q == '"' && p[1]) { p++; continue; }
+            if (c == q) q = 0;
+            else if (q == '"' && (c == '`' || (c == '$' && p[1] == '('))) return false;
+            continue;
+        }
+        if (c == '\'' || c == '"') { q = c; at_word = false; continue; }
+        if (c == '\\' && p[1]) { p++; continue; }
+        if (c == ';' || c == '&' || c == '>' || c == '<' || c == '`' || c == '\n') return false;
+        if (c == '$' && p[1] == '(') return false;
+        if (c == '|') {
+            if (p[1] == '|') return false;
+            at_word = true; continue;
+        }
+        if (c == ' ' || c == '\t') continue;
+        if (at_word) {
+            size_t w = strcspn(p, " \t|;&<>");
+            bool good = false;
+            for (int i = 0; ok[i]; i++)
+                if (strlen(ok[i]) == w && strncmp(p, ok[i], w) == 0) { good = true; break; }
+            if (!good) return false;
+            p += w - 1;
+            at_word = false;
+        }
+    }
+    return q == 0;
+}
+
 /* Truncate an oversized tool result keeping the HEAD and the TAIL — the middle
  * of long output is usually noise, while test runners put the first failures at
  * the top and the pass/fail summary at the bottom. Line-aware (keeps at most
  * head_lines + tail_lines lines) with a hard byte ceiling. Edits in place (the
  * result is always shorter). Returns bytes dropped (0 = left unchanged). */
 static size_t truncate_tool_result(char *s, int head_lines, int tail_lines,
-                                   size_t max_bytes) {
+                                   size_t max_bytes, const char *save_as) {
+    /* tail_lines < 0: a file view. Keep the HEAD only, so what the model sees is
+       contiguous, and point at where it continues; never cut a hole. */
+    bool page_mode = tail_lines < 0;
+    if (page_mode) tail_lines = 0;
     size_t len = strlen(s);
     size_t nlines = 1;
     for (size_t i = 0; i < len; i++) if (s[i] == '\n') nlines++;
@@ -1032,7 +1077,13 @@ static size_t truncate_tool_result(char *s, int head_lines, int tail_lines,
        array is serialized — killing the whole turn with an empty request (seen
        for real: a fetched page with box-drawing glyphs ended three runs at
        prompt_tokens=0 with no error shown). Continuation bytes are 10xxxxxx. */
-    size_t half = max_bytes / 2;
+    size_t half = page_mode ? max_bytes : max_bytes / 2;
+    if (page_mode) tail_start = len;               /* no tail: drop everything after the head */
+    if (page_mode && head_end > half) {
+        head_end = half;
+        while (head_end > 0 && s[head_end - 1] != '\n') head_end--;   /* end on a whole line */
+        if (head_end == 0) head_end = half;
+    }
     if (head_end > half) {
         head_end = half;
         while (head_end > 0 && ((unsigned char) s[head_end] & 0xC0) == 0x80) head_end--;
@@ -1047,10 +1098,37 @@ static size_t truncate_tool_result(char *s, int head_lines, int tail_lines,
     int dropped_lines = 0;
     for (size_t i = head_end; i < tail_start; i++) if (s[i] == '\n') dropped_lines++;
 
-    char marker[96];
-    int mlen = snprintf(marker, sizeof marker,
-        "\n[... %d lines / %zu chars truncated (head+tail kept) ...]\n",
-        dropped_lines, dropped_bytes);
+    /* Say where the cut text IS. The bare "N lines truncated" note left the model
+       working from code with a hole in it: measured 2026-12-18, 14 of DeepSeek's
+       26 source dumps through bash lost 25+ lines of the middle, and it never
+       asked for them back. So the full output is saved and the note gives the
+       exact `read` call that returns the missing lines (read is not capped). */
+    char marker[400];
+    int mlen;
+    bool saved = false;
+    if (save_as && *save_as) {
+        FILE *sf = fopen(save_as, "w");
+        if (sf) { saved = fwrite(s, 1, len, sf) == len; fclose(sf); }
+    }
+    if (saved && page_mode) {
+        int first_cut = 1;
+        for (size_t i = 0; i < head_end; i++) if (s[i] == '\n') first_cut++;
+        mlen = snprintf(marker, sizeof marker,
+            "[... output continues: %d more lines (%zu chars). Nothing above was cut. "
+            "Next part: read file=%s start=%d ...]\n",
+            dropped_lines + 1, dropped_bytes, save_as, first_cut);
+    } else if (saved) {
+        int first_cut = 1;
+        for (size_t i = 0; i < head_end; i++) if (s[i] == '\n') first_cut++;
+        mlen = snprintf(marker, sizeof marker,
+            "\n[... %d lines / %zu chars cut from the middle. The full output is saved: "
+            "read file=%s start=%d count=%d returns exactly the cut lines ...]\n",
+            dropped_lines, dropped_bytes, save_as, first_cut, dropped_lines + 1);
+    } else {
+        mlen = snprintf(marker, sizeof marker,
+            "\n[... %d lines / %zu chars truncated (head+tail kept) ...]\n",
+            dropped_lines, dropped_bytes);
+    }
     if (mlen < 0) return 0;
 
     size_t tail_len = len - tail_start;
@@ -4869,9 +4947,19 @@ static void run_agentic_turn(char *user_input,
                 /* Truncate tool result if too large — line-aware, head+tail.
                    The dim "└ <summary>" sub-line (printed below) reports the outcome
                    (and any trim) directly under the activity header. */
+                char full_out[160];
+                snprintf(full_out, sizeof full_out, ".basi/tool-output-%d-%d.txt",
+                         (int) getpid(), g_journal_seq);
+                bool file_view = false;
+                if (call_name && strcmp(call_name, "bash") == 0 && call_env) {
+                    char *cmd = jx_get_string(call_env, "arguments.command");
+                    file_view = is_file_view_command(cmd);
+                    free(cmd);
+                }
                 size_t dropped = truncate_tool_result(tool_result,
-                        TOOL_RESULT_HEAD_LINES, TOOL_RESULT_TAIL_LINES,
-                        TOOL_RESULT_MAX_BYTES);
+                        file_view ? READ_WINDOW_LINES : TOOL_RESULT_HEAD_LINES,
+                        file_view ? -1 : TOOL_RESULT_TAIL_LINES,
+                        TOOL_RESULT_MAX_BYTES, full_out);
 
                 /* Re-read dedup: if this substantial result is byte-identical to one the
                    model already received this turn, re-reading it added nothing — replace
