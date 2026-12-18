@@ -138,6 +138,17 @@ static int ctxlen_of(const json &m) {
     return 0;
 }
 
+/* The listing gives "accounts/fireworks/models/x" while the user may have passed
+ * just "x" (Fireworks serves either): compare the last path segment too. */
+static bool same_model_id(const std::string &listed, const std::string &wanted) {
+    if (listed == wanted) return true;
+    auto leaf = [](const std::string &s) {
+        size_t k = s.rfind('/');
+        return k == std::string::npos ? s : s.substr(k + 1);
+    };
+    return leaf(listed) == leaf(wanted);
+}
+
 extern "C" int srvchat_remote_context_length(void) {
     if (!g_rem_on) return 0;
 
@@ -146,7 +157,7 @@ extern "C" int srvchat_remote_context_length(void) {
         json d = json::parse(http_get(g_rem_url + "/models", g_rem_key));
         if (d.contains("data") && d["data"].is_array())
             for (const json &m : d["data"])
-                if (m.is_object() && m.value("id", std::string()) == g_rem_model) {
+                if (m.is_object() && same_model_id(m.value("id", std::string()), g_rem_model)) {
                     int v = ctxlen_of(m);
                     if (v > 0) return v;
                     break;
@@ -163,7 +174,11 @@ extern "C" int srvchat_remote_context_length(void) {
         std::string host = (host_end == std::string::npos) ? g_rem_url
                                                            : g_rem_url.substr(0, host_end);
         try {
-            json d = json::parse(http_get(host + "/v1/" + g_rem_model, g_rem_key));
+            /* `--api-model deepseek-v4p1-flash-1214` is accepted for inference, but
+             * this endpoint only knows the full path: expand a bare name. */
+            std::string path = g_rem_model.find('/') == std::string::npos
+                ? "accounts/fireworks/models/" + g_rem_model : g_rem_model;
+            json d = json::parse(http_get(host + "/v1/" + path, g_rem_key));
             int v = ctxlen_of(d);
             if (v > 0) return v;
         } catch (...) { /* fall through to the caller's default */ }
