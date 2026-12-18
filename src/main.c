@@ -775,9 +775,25 @@ int request_approval(const char *tool_label, const char *cmd) {
  * gone. Measured on a 17 KB paper read whole: the 9.3 KB that went missing was its
  * entire method section. A window now survives the cut (the header and footer are
  * each under 512 bytes), and a file that does not fit is paged instead. */
-#define READ_WINDOW_LINES      (TOOL_RESULT_HEAD_LINES + TOOL_RESULT_TAIL_LINES - 10)
-#define READ_WINDOW_MAX_BYTES  (TOOL_RESULT_MAX_BYTES - 1024)
-#define READ_WHOLE_MAX_BYTES   READ_WINDOW_MAX_BYTES  /* and <= READ_WINDOW_LINES: returned whole */
+/* The window is the size other harnesses use (Claude Code, Pi, OpenCode: 2000
+ * lines, Pi also 50 KB). At about 240 lines / 7 KB, one 2000-line source file
+ * took a model 15-30 calls to read. A read is exempt from the 8 KB tool-result
+ * cap (its window is the limit), and on a small local context the byte limit
+ * shrinks to an eighth of the window so one read can't crowd it out. */
+#define READ_WINDOW_LINES      2000
+#define READ_WINDOW_BYTES_MAX  (50 * 1024)
+extern int basi_srv_ctx_total;   /* defined below with the server state */
+static size_t read_window_max_bytes(void) {
+    size_t cap = READ_WINDOW_BYTES_MAX;
+    if (basi_srv_ctx_total > 0) {
+        size_t eighth = (size_t) basi_srv_ctx_total * 4 / 8;   /* ~4 bytes per token */
+        if (eighth < cap) cap = eighth;
+    }
+    if (cap < TOOL_RESULT_MAX_BYTES - 1024) cap = TOOL_RESULT_MAX_BYTES - 1024;
+    return cap;
+}
+#define READ_WINDOW_MAX_BYTES  read_window_max_bytes()
+#define READ_WHOLE_MAX_BYTES   read_window_max_bytes()  /* and <= READ_WINDOW_LINES: returned whole */
 
 /* Read a WINDOW of a file's lines. 1-based `start`, `count` lines (<=0 => defaults).
  * A file that fits whole (<= READ_WHOLE_MAX_BYTES) and was requested without an
@@ -2738,7 +2754,7 @@ static void repl_add_message(BasiMsg **messages,
    size (set at spawn). The ctx meter / compaction trigger / "tokens remaining"
    hint all read these. */
 static int basi_srv_ctx_used  = 0;
-static int basi_srv_ctx_total = 0;
+int basi_srv_ctx_total = 0;   /* not static: declared early for read_window_max_bytes() */
 
 static int context_used_tokens(void) {
     return basi_srv_ctx_used;
@@ -5078,10 +5094,16 @@ static void run_agentic_turn(char *user_input,
                     file_view = is_file_view_command(cmd);
                     free(cmd);
                 }
+                /* read and sessions page themselves inside the read window; a
+                   bash file view is paged the same way. Everything else keeps the
+                   8 KB head+tail cut. */
+                bool paged = file_view || (call_name && (strcmp(call_name, "read") == 0 ||
+                                                         strcmp(call_name, "sessions") == 0));
                 size_t dropped = truncate_tool_result(tool_result,
-                        file_view ? READ_WINDOW_LINES : TOOL_RESULT_HEAD_LINES,
-                        file_view ? -1 : TOOL_RESULT_TAIL_LINES,
-                        TOOL_RESULT_MAX_BYTES, full_out);
+                        paged ? READ_WINDOW_LINES + 10 : TOOL_RESULT_HEAD_LINES,
+                        paged ? -1 : TOOL_RESULT_TAIL_LINES,
+                        paged ? read_window_max_bytes() + 1024 : TOOL_RESULT_MAX_BYTES,
+                        full_out);
 
                 /* Re-read dedup: if this substantial result is byte-identical to one the
                    model already received this turn, re-reading it added nothing — replace
