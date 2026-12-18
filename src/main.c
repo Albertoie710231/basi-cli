@@ -4997,8 +4997,9 @@ static void run_agentic_turn(char *user_input,
             fflush(stdout);
 
             ADD_MESSAGE("user",
-                "You have used your entire tool budget, so no further tool calls are "
-                "possible. Answer now, from what you have already found. Give the best "
+                "You have used this turn's tool budget, so no further tool calls are "
+                "possible in THIS turn (the user's next message starts a fresh budget, with "
+                "every tool available again). Answer now, from what you have already found. Give the best "
                 "complete answer you can: state what you established, and where you were "
                 "still uncertain, say so explicitly rather than leaving it out.");
 
