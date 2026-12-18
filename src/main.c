@@ -4435,20 +4435,36 @@ static bool envelope_tool_name(const char *c, char *out, size_t outlen) {
  * re-reads the file from scratch, refills the context, and forces the next
  * elision. Naming the entry breaks that cycle and keeps the stubs distinct. */
 static void elide_one(BasiMsg *msg, int my_seq);
+
+/* Old call/result pairs past the protected window are removed outright and
+ * replaced by ONE marker pair naming the journal entries they held. A marker
+ * result stands for entries #a..#b, so it counts as b-a+1 results when the
+ * journal numbers are worked out. */
+#define REMOVED_PREFIX "[BASI removed tool entries #"
+static int result_weight(const char *c) {
+    int a, b;
+    if (c && strncmp(c, REMOVED_PREFIX, strlen(REMOVED_PREFIX)) == 0 &&
+        sscanf(c + strlen(REMOVED_PREFIX), "%d-#%d", &a, &b) == 2 && b >= a)
+        return b - a + 1;
+    return 1;
+}
 static int elide_old_tool_results(BasiMsg *messages, size_t mc, int keep) {
     /* Journal entries are numbered in the order results were produced, so the
      * k-th tool_result message is journal entry k. Count forwards, elide
      * backwards, and a stub can name the exact entry to grep for. */
     int total = 0;
     for (size_t i = 0; i < mc; i++)
-        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0) total++;
+        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0)
+            total += result_weight(messages[i].content);
 
-    int seen = 0, elided = 0, seq = total;
+    int seen = 0, elided = 0, seq = total + 1;
     for (size_t i = mc; i-- > 0; ) {
         const char *role = messages[i].role, *c = messages[i].content;
         if (!role || strcmp(role, "tool_result") != 0) continue;
-        int my_seq = seq--;
-        if (c && strncmp(c, ELIDE_STUB_PREFIX, strlen(ELIDE_STUB_PREFIX)) == 0) continue;
+        seq -= result_weight(c);
+        int my_seq = seq;
+        if (c && (strncmp(c, ELIDE_STUB_PREFIX, strlen(ELIDE_STUB_PREFIX)) == 0 ||
+                  strncmp(c, REMOVED_PREFIX, strlen(REMOVED_PREFIX)) == 0)) continue;
         if (++seen <= keep) continue;
 
         elide_one(&messages[i], my_seq);
@@ -4498,7 +4514,8 @@ static bool is_tool_role(const char *role) {
 }
 static bool already_stubbed(const char *c) {
     return c && (strncmp(c, ELIDE_STUB_PREFIX, strlen(ELIDE_STUB_PREFIX)) == 0 ||
-                 strstr(c, ELIDED_CALL_MARK) != NULL);
+                 strstr(c, ELIDED_CALL_MARK) != NULL ||
+                 strstr(c, "BASI removed tool entries #") != NULL);
 }
 
 /* Replace a tool_call's arguments with a pointer to its journal entry. Stays a
@@ -4525,7 +4542,8 @@ static int prune_old_tool_outputs(BasiMsg *messages, size_t mc) {
 
     int total = 0;
     for (size_t i = 0; i < mc; i++)
-        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0) total++;
+        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0)
+            total += result_weight(messages[i].content);
 
     for (int pass = 0; pass < 2; pass++) {
         long kept = 0, reclaim = 0;
@@ -4534,7 +4552,7 @@ static int prune_old_tool_outputs(BasiMsg *messages, size_t mc) {
             const char *role = messages[i].role, *c = messages[i].content;
             if (!is_tool_role(role)) continue;
             bool is_result = strcmp(role, "tool_result") == 0;
-            if (is_result) seq--;
+            if (is_result) seq -= result_weight(c);
             int my_seq = seq;                       /* a call shares its result's number */
             if (!c || already_stubbed(c)) continue;
             long t = (long) strlen(c) / 4;
@@ -4555,6 +4573,106 @@ static int prune_old_tool_outputs(BasiMsg *messages, size_t mc) {
         }
     }
     return 0;
+}
+
+/* Past the protected tool window, remove old call/result pairs outright.
+ * Stubs alone still pile up (one per call, plus every small item that was
+ * never worth a stub), so a long session kept growing. Each run of old pairs
+ * becomes ONE marker pair naming the journal entries it held; the journal
+ * keeps every call and result, so nothing is lost. Only acts once at least
+ * COLLAPSE_MIN_PAIRS pairs would go, so the prompt cache breaks rarely. */
+#define COLLAPSE_MIN_PAIRS 40
+static int collapse_old_tool_pairs(BasiMsg *messages, size_t *mcp) {
+    size_t mc = *mcp;
+    int protect = PRUNE_PROTECT_DEFAULT;
+    const char *e = getenv("BASI_PRUNE_PROTECT");
+    if (e && *e) protect = atoi(e);
+    if (protect <= 0 || mc < 4) return 0;
+
+    /* journal range of every result, counted forwards */
+    int *lo = calloc(mc, sizeof(int)), *hi = calloc(mc, sizeof(int));
+    if (!lo || !hi) { free(lo); free(hi); return 0; }
+    int total = 0;
+    for (size_t i = 0; i < mc; i++)
+        if (messages[i].role && strcmp(messages[i].role, "tool_result") == 0) {
+            int w = result_weight(messages[i].content);
+            lo[i] = total + 1; total += w; hi[i] = total;
+        }
+
+    /* newest-first: find where the protected window starts */
+    long kept = 0;
+    size_t old_end = 0;                       /* messages [0, old_end) are old */
+    bool found = false;
+    for (size_t i = mc; i-- > 0; ) {
+        const char *role = messages[i].role, *c = messages[i].content;
+        if (!is_tool_role(role)) continue;
+        int my_seq = strcmp(role, "tool_result") == 0 ? hi[i]
+                   : (i + 1 < mc ? hi[i + 1] : total);
+        long t = c ? (long) strlen(c) / 4 : 0;
+        if (my_seq > total - ELIDE_KEEP_RECENT || kept + t <= protect) { kept += t; continue; }
+        old_end = i + 1; found = true; break;
+    }
+    if (!found) { free(lo); free(hi); return 0; }
+    /* keep a pair whole: if the boundary splits call|result, leave the call */
+    if (old_end > 0 && old_end < mc && messages[old_end - 1].role &&
+        strcmp(messages[old_end - 1].role, "tool_call") == 0) old_end--;
+
+    /* count removable pairs first */
+    int removable = 0;
+    for (size_t i = 0; i + 1 < old_end; i++) {
+        if (!messages[i].role || strcmp(messages[i].role, "tool_call") != 0) continue;
+        if (!messages[i + 1].role || strcmp(messages[i + 1].role, "tool_result") != 0) continue;
+        if (i + 2 < mc && messages[i + 2].role && strcmp(messages[i + 2].role, "image") == 0) continue;
+        if (result_weight(messages[i + 1].content) == 1) removable++;
+    }
+    int min_pairs = COLLAPSE_MIN_PAIRS;
+    const char *mp = getenv("BASI_COLLAPSE_MIN");      /* tests only */
+    if (mp && *mp && atoi(mp) > 0) min_pairs = atoi(mp);
+    if (removable < min_pairs) { free(lo); free(hi); return 0; }
+
+    /* rewrite in place */
+    size_t w = 0;
+    int removed = 0;
+    for (size_t i = 0; i < mc; ) {
+        bool pair = i + 1 < old_end
+            && messages[i].role && strcmp(messages[i].role, "tool_call") == 0
+            && messages[i + 1].role && strcmp(messages[i + 1].role, "tool_result") == 0
+            && !(i + 2 < mc && messages[i + 2].role && strcmp(messages[i + 2].role, "image") == 0);
+        if (!pair) { messages[w++] = messages[i++]; continue; }
+        /* a run of consecutive pairs */
+        size_t j = i;
+        int a = lo[i + 1], b = hi[i + 1], n = 0;
+        while (j + 1 < old_end
+               && messages[j].role && strcmp(messages[j].role, "tool_call") == 0
+               && messages[j + 1].role && strcmp(messages[j + 1].role, "tool_result") == 0
+               && !(j + 2 < mc && messages[j + 2].role && strcmp(messages[j + 2].role, "image") == 0)) {
+            b = hi[j + 1];
+            n += hi[j + 1] - lo[j + 1] + 1;
+            j += 2;
+        }
+        if (j - i == 2 && result_weight(messages[i + 1].content) > 1) {
+            /* a lone marker already: keep it as is */
+            messages[w++] = messages[i]; messages[w++] = messages[i + 1];
+            i = j; continue;
+        }
+        for (size_t k = i; k < j; k++) free((void *) messages[k].content);
+        char call[512], res[1024];
+        snprintf(call, sizeof call,
+            "{\"name\":\"bash\",\"arguments\":{\"command\":\"# BASI removed tool entries #%d-#%d from the context\"}}",
+            a, b);
+        snprintf(res, sizeof res,
+            REMOVED_PREFIX "%d-#%d: %d earlier tool calls and their results were removed from the "
+            "context to keep it small. You already ran them; do not redo them. Every call and result "
+            "is in %s. To recall entry #k: bash grep -A60 '## \\[k\\]' %s]",
+            a, b, n, journal_path(), journal_path());
+        messages[w].role = messages[i].role;     messages[w++].content = strdup(call);
+        messages[w].role = messages[i + 1].role; messages[w++].content = strdup(res);
+        removed += (int) (j - i) / 2;
+        i = j;
+    }
+    *mcp = w;
+    free(lo); free(hi);
+    return removed;
 }
 
 static void run_agentic_turn(char *user_input,
@@ -4747,6 +4865,10 @@ static void run_agentic_turn(char *user_input,
                 if (p > 0)
                     printf("\033[33m[Context: pruned %d old tool call(s)/output(s) past the newest tool-traffic window -> %s; grep to recall]\033[0m\n",
                            p, journal_path());
+                int r = collapse_old_tool_pairs(*messages_p, msg_count_p);
+                if (r > 0)
+                    printf("\033[33m[Context: removed %d old tool call/result pair(s) -> %s; grep to recall]\033[0m\n",
+                           r, journal_path());
             }
             if (context_used_tokens() > (basi_srv_ctx_total * 3) / 4) {
                 int e = elide_old_tool_results(*messages_p, *msg_count_p, ELIDE_KEEP_RECENT);
