@@ -2133,7 +2133,14 @@ static void save_default_model(const char *path, int ngl, int ctx) {
  * model still exists, so a deleted model must not silently reset it to Vulkan.
  * An unknown name is ignored by backend_select, so a stale line can't break a
  * launch. */
+/* Set by load_default_model when the saved default names a model that is no longer
+ * readable (deleted, moved, its disk unmounted), "" otherwise. Lets each caller say
+ * WHY there is no model instead of a generic "needs a model": without it a deleted
+ * default looked like BASI had forgotten the setting. */
+static char g_default_missing[1100] = "";
+
 static bool load_default_model(char *path_out, size_t n, int *ngl, int *ctx) {
+    g_default_missing[0] = '\0';
     char dir[512]; default_model_dir(dir, sizeof dir);
     char file[600]; snprintf(file, sizeof file, "%s/default-model", dir);
     FILE *f = fopen(file, "r");
@@ -2151,7 +2158,41 @@ static bool load_default_model(char *path_out, size_t n, int *ngl, int *ctx) {
     }
     fclose(f);
     if (!path_out[0]) return false;
-    return access(path_out, R_OK) == 0;
+    if (access(path_out, R_OK) == 0) return true;
+    snprintf(g_default_missing, sizeof g_default_missing, "%s", path_out);
+    return false;
+}
+
+/* The message for a saved default that is gone, or nothing when it is not. The
+ * picker can open only when someone is there to use it; a one-shot run (-p,
+ * --deepsearch, tune, a harness) must say what to do and stop, never block on a
+ * menu. */
+static void report_default_missing(bool opening_picker) {
+    if (!g_default_missing[0]) return;
+    if (opening_picker)
+        fprintf(stderr, "\033[33m[model] the saved default model is no longer on disk:\n"
+                        "        %s\n"
+                        "        opening the model picker — your pick becomes the new default.\033[0m\n",
+                g_default_missing);
+    else
+        fprintf(stderr, "\033[33m[model] the saved default model is no longer on disk:\n"
+                        "        %s\n"
+                        "        pick a new one with `basi --pick` (it becomes the default), "
+                        "or pass -m <model.gguf>.\033[0m\n",
+                g_default_missing);
+}
+
+/* $BASI_MODEL, the documented fallback model PATH — or NULL when it is unset or
+ * names a file that is not there. A stale one (a wrapper script exporting a model
+ * since deleted) used to win over the picker and send BASI to launch a server on a
+ * missing file; now it is reported and skipped, so the guardrail above applies. */
+static const char *env_model_if_present(void) {
+    const char *m = getenv("BASI_MODEL");
+    if (!m || !*m) return NULL;
+    if (access(m, R_OK) == 0) return m;
+    fprintf(stderr, "\033[33m[model] BASI_MODEL names a model that is not on disk, ignoring it:\n"
+                    "        %s\033[0m\n", m);
+    return NULL;
 }
 
 /* Does a default-model config file exist at all (valid or not)? Used to decide
@@ -5430,7 +5471,8 @@ static int tune_cmd(int argc, char **argv) {
     static char defp[1100];
     int dngl = 99, dctx = 0, from_default = 0;
     if (!model && load_default_model(defp, sizeof defp, &dngl, &dctx)) { model = defp; from_default = 1; }
-    if (!model && getenv("BASI_MODEL")) model = getenv("BASI_MODEL");
+    if (!model) model = env_model_if_present();
+    if (!model) report_default_missing(false);
     if (!model) { fprintf(stderr, "tune: no model — pass a .gguf path\n"); return 2; }
     if (access(model, R_OK) != 0) { fprintf(stderr, "tune: cannot read %s\n", model); return 2; }
     /* No -ngl given: let llama-server's --fit choose the offload. A fixed -ngl 99 fails
@@ -5784,7 +5826,8 @@ int main(int argc, char **argv) {
             if (d_ctx > 0) ctx_override = d_ctx;
         }
     }
-    if (!model_path) model_path = getenv("BASI_MODEL");
+    if (!model_path) model_path = env_model_if_present();
+    if (!model_path) report_default_missing(!oneshot);
     if (!model_path && oneshot) {
         fprintf(stderr,
             "Error: non-interactive mode (--deepsearch / -p) needs a model — "
