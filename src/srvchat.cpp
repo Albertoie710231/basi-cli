@@ -681,6 +681,12 @@ static int complete_n_once(
     AnswerKey akey;
     const bool akey_on = g_answer_key_req;
     if (akey_on) { akey.curl_pid = cpid; akey.start(port); }
+    /* Our own clock, for servers that send no llama-server `timings` block (hosted
+       APIs, other OpenAI-compatible servers): without it the caller divided the tokens by the whole
+       request — prompt reading included — and a short turn after a 4k prompt read
+       11 tok/s from a server generating at 70+. */
+    const double t_req = srvchat_now_s();
+    double t_first = 0.0;
     while (!looped && (len = getline(&line, &cap, p)) != -1) {
         char *j = strstr(line, "data:");
         if (!j) {
@@ -703,6 +709,16 @@ static int complete_n_once(
 
                 if (ch.contains("delta") && ch["delta"].is_object()) {
                     const json &delta = ch["delta"];
+                    /* The first generated token ends the prompt phase: a role-only
+                       opening chunk does not count, real text or a tool call does. */
+                    if (t_first == 0.0 &&
+                        ((delta.contains("reasoning_content") && delta["reasoning_content"].is_string() &&
+                          !delta["reasoning_content"].get_ref<const std::string &>().empty()) ||
+                         (delta.contains("content") && delta["content"].is_string() &&
+                          !delta["content"].get_ref<const std::string &>().empty()) ||
+                         (delta.contains("tool_calls") && delta["tool_calls"].is_array() &&
+                          !delta["tool_calls"].empty())))
+                        t_first = srvchat_now_s();
                     if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string()) {
                         std::string r = delta["reasoning_content"].get<std::string>();
                         if (!r.empty()) {
@@ -775,6 +791,16 @@ static int complete_n_once(
         }
     }
     free(line);
+    /* No server timings: split the request at the first token. Decode speed is the
+       tokens after it over the time after it; the prompt time is the wait for it.
+       prompt_tps stays 0 — the server did not say how many prompt tokens it
+       actually processed (a reused prefix is not work), so no rate is honest. */
+    if (st.tps <= 0.0 && t_first > 0.0) {
+        const double t_end = srvchat_now_s();
+        if (st.completion_tokens > 1 && t_end > t_first)
+            st.tps = (st.completion_tokens - 1) / (t_end - t_first);
+        if (st.prompt_ms <= 0.0) st.prompt_ms = (t_first - t_req) * 1000.0;
+    }
     if (akey_on) akey.finish();
     fclose(p);   /* after a loop: curl gets SIGPIPE, the connection drops, the server stops */
     waitpid(cpid, nullptr, 0);
